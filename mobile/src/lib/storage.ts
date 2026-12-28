@@ -7,6 +7,9 @@ import { clearAuthStorage, generateRandomHex } from './supabase';
 export interface UserSettings {
   wifiOnlyDownloads: boolean;
   dailyCellularCapMb: number;
+  defaultWifiQuality: QualityOption;
+  defaultCellularQuality: QualityOption;
+  showDailyDataBar: boolean;
   demoUrlTtlSeconds: number | null;
   demoLeaseMinutes: number | null;
   demoSubscriptionExpired: boolean;
@@ -40,9 +43,14 @@ const ENC_KEY = 'rl_user_encryption_key';
 const STORE_OPTS: SecureStore.SecureStoreOptions = {
   keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY,
 };
+const VALID_QUALITIES = new Set<QualityOption>(['audio', '360p', '480p', '720p', '1080p']);
+const isQuality = (v: unknown): v is QualityOption => typeof v === 'string' && VALID_QUALITIES.has(v as QualityOption);
 const DEFAULT_SETTINGS: UserSettings = {
   wifiOnlyDownloads: true,
   dailyCellularCapMb: DEFAULT_DAILY_CAP_MB,
+  defaultWifiQuality: '720p',
+  defaultCellularQuality: '480p',
+  showDailyDataBar: true,
   demoUrlTtlSeconds: null,
   demoLeaseMinutes: null,
   demoSubscriptionExpired: false,
@@ -89,6 +97,11 @@ export async function getSettings(): Promise<UserSettings> {
       typeof s.dailyCellularCapMb === 'number' && Number.isFinite(s.dailyCellularCapMb) && s.dailyCellularCapMb > 0
         ? s.dailyCellularCapMb
         : DEFAULT_DAILY_CAP_MB,
+    defaultWifiQuality: isQuality(s.defaultWifiQuality) ? s.defaultWifiQuality : DEFAULT_SETTINGS.defaultWifiQuality,
+    defaultCellularQuality: isQuality(s.defaultCellularQuality)
+      ? s.defaultCellularQuality
+      : DEFAULT_SETTINGS.defaultCellularQuality,
+    showDailyDataBar: typeof s.showDailyDataBar === 'boolean' ? s.showDailyDataBar : DEFAULT_SETTINGS.showDailyDataBar,
     demoUrlTtlSeconds:
       typeof s.demoUrlTtlSeconds === 'number' && Number.isFinite(s.demoUrlTtlSeconds) ? s.demoUrlTtlSeconds : null,
     demoLeaseMinutes:

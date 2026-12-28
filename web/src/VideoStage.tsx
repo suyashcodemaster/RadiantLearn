@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
 import type { Lecture, LectureVariant, QualityOption } from '../../shared/contracts';
-import { PLAYBACK_RATES, QUALITY_LABELS, formatBytes, formatDuration, sortVariants, type TranscriptCue } from './lib';
+import { PLAYBACK_RATES, formatBytes, formatDuration, formatQualityLabel, sortVariants, type TranscriptCue } from './lib';
 
 interface VideoStageProps {
   lecture: Lecture;
@@ -23,6 +23,7 @@ interface VideoStageProps {
   onToggleAudioOnly: () => void;
   onToggleCaptions: () => void;
   onTimeUpdate: (time: number, duration: number, playbackRate: number) => void;
+  onStreamBytes?: (deltaBytes: number) => void;
   onRetryUrl: () => Promise<boolean>;
   onRegisterSeek: (seekFn: ((seconds: number) => void) | null) => void;
 }
@@ -31,6 +32,7 @@ interface PendingRestore { time: number; rate: number; play: boolean }
 interface WatermarkState { top: number; left: number; clock: string }
 
 const REWIND_THRESHOLD_MS = 5 * 60 * 1000;
+const FLUSH_BYTES_THRESHOLD = 128 * 1024;
 const preventContext = (e: MouseEvent<HTMLElement>) => e.preventDefault();
 const randomWatermark = (): WatermarkState => {
   const now = new Date();
@@ -47,7 +49,7 @@ export function VideoStage({
   lecture, variant, quality, mediaUrl, isLoadingUrl, urlError, blockedMessage,
   initialPosition, initialPlaybackRate, captionsEnabled, hasCaptions, activeCue,
   userEmail, dailyBudgetMb, expiresAt, demoTtlActive,
-  onSelectQuality, onToggleAudioOnly, onToggleCaptions, onTimeUpdate, onRetryUrl, onRegisterSeek,
+  onSelectQuality, onToggleAudioOnly, onToggleCaptions, onTimeUpdate, onStreamBytes, onRetryUrl, onRegisterSeek,
 }: VideoStageProps) {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -62,6 +64,8 @@ export function VideoStage({
   const hiddenAtRef = useRef<number | null>(null);
   const rewindTimerRef = useRef<number | null>(null);
   const prevMediaUrlRef = useRef<string | null>(mediaUrl);
+  const lastStreamedTimeRef = useRef<number | null>(null);
+  const streamBytesAccRef = useRef<number>(0);
 
   const [playbackRate, setPlaybackRate] = useState(initialPlaybackRate);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -78,8 +82,19 @@ export function VideoStage({
   const budgetBytes = dailyBudgetMb * 1024 * 1024;
   const getActiveMedia = useCallback((): HTMLMediaElement | null => (isAudioOnly ? audioRef.current : videoRef.current), [isAudioOnly]);
 
+  const flushStreamBytes = useCallback(() => {
+    if (streamBytesAccRef.current > 0 && onStreamBytes) {
+      onStreamBytes(Math.round(streamBytesAccRef.current));
+      streamBytesAccRef.current = 0;
+    }
+    lastStreamedTimeRef.current = null;
+  }, [onStreamBytes]);
+
+  useEffect(() => flushStreamBytes, [flushStreamBytes]);
+
   useEffect(() => {
     if (lastLectureIdRef.current === lecture.id) return;
+    flushStreamBytes();
     lastLectureIdRef.current = lecture.id;
     lastTimeRef.current = initialPosition;
     lastDurationRef.current = lecture.durationSeconds;
@@ -92,9 +107,8 @@ export function VideoStage({
     setIsRecovering(false);
     setMediaErrorText(null);
     setRewindNotice(false);
-  }, [lecture.id, lecture.durationSeconds, initialPosition, initialPlaybackRate]);
+  }, [lecture.id, lecture.durationSeconds, initialPosition, initialPlaybackRate, flushStreamBytes]);
 
-  // Preserve exact position when URL refreshes silently for the same lecture (e.g. demo TTL toggle)
   useEffect(() => {
     const prev = prevMediaUrlRef.current;
     prevMediaUrlRef.current = mediaUrl;
@@ -102,8 +116,8 @@ export function VideoStage({
       pendingRestoreRef.current = { time: lastTimeRef.current, rate: lastRateRef.current, play: wasPlayingRef.current };
     }
     if (mediaUrl) setMediaErrorText(null);
-    else setIsPlaying(false);
-  }, [mediaUrl]);
+    else { flushStreamBytes(); setIsPlaying(false); }
+  }, [mediaUrl, flushStreamBytes]);
 
   useEffect(() => {
     const id = window.setInterval(() => setWatermark(randomWatermark()), 15000);
@@ -133,6 +147,7 @@ export function VideoStage({
   const seekTo = useCallback((seconds: number) => {
     const media = getActiveMedia();
     const target = Math.max(0, seconds);
+    lastStreamedTimeRef.current = null;
     if (!media) {
       lastTimeRef.current = target;
       pendingRestoreRef.current = { time: target, rate: lastRateRef.current, play: false };
@@ -151,7 +166,6 @@ export function VideoStage({
     return () => onRegisterSeek(null);
   }, [onRegisterSeek, seekTo]);
 
-  // Smart 5-second rewind when returning after >5 minutes away
   useEffect(() => {
     const onVis = () => {
       if (document.visibilityState === 'hidden') { hiddenAtRef.current = Date.now(); return; }
@@ -220,12 +234,14 @@ export function VideoStage({
   };
 
   const prepareSwitch = () => {
+    flushStreamBytes();
     pendingRestoreRef.current = capturePlayback();
     retriedUrlRef.current = null;
     setMediaErrorText(null);
   };
 
   const triggerRetry = async (preserve: PendingRestore) => {
+    flushStreamBytes();
     pendingRestoreRef.current = preserve;
     setIsRecovering(true);
     setMediaErrorText(null);
@@ -239,6 +255,7 @@ export function VideoStage({
   const handleLoadedMetadata = () => {
     const media = getActiveMedia();
     if (!media) return;
+    lastStreamedTimeRef.current = null;
     const dur = safeDuration(media, lecture.durationSeconds);
     lastDurationRef.current = dur;
     const restore = pendingRestoreRef.current;
@@ -263,6 +280,20 @@ export function VideoStage({
     const media = getActiveMedia();
     if (!media) return;
     const dur = safeDuration(media, lastDurationRef.current);
+    if (!media.paused && !media.ended && !blockedMessage && onStreamBytes) {
+      const prev = lastStreamedTimeRef.current;
+      lastStreamedTimeRef.current = media.currentTime;
+      if (prev !== null) {
+        const deltaSec = media.currentTime - prev;
+        if (deltaSec > 0 && deltaSec <= 5 && dur > 0) {
+          streamBytesAccRef.current += (deltaSec / dur) * variant.sizeBytes;
+          if (streamBytesAccRef.current >= FLUSH_BYTES_THRESHOLD) {
+            onStreamBytes(Math.round(streamBytesAccRef.current));
+            streamBytesAccRef.current = 0;
+          }
+        }
+      }
+    }
     lastTimeRef.current = media.currentTime;
     lastDurationRef.current = dur;
     lastRateRef.current = media.playbackRate;
@@ -271,6 +302,7 @@ export function VideoStage({
 
   const handlePlay = () => {
     wasPlayingRef.current = true;
+    lastStreamedTimeRef.current = getActiveMedia()?.currentTime ?? null;
     setIsPlaying(true);
     setIsRecovering(false);
     setMediaErrorText(null);
@@ -279,12 +311,14 @@ export function VideoStage({
 
   const handlePause = () => {
     const media = getActiveMedia();
+    flushStreamBytes();
     if (!isRecovering) wasPlayingRef.current = false;
     setIsPlaying(false);
     if (media) onTimeUpdate(media.currentTime, safeDuration(media, lastDurationRef.current), media.playbackRate);
   };
 
   const handleMediaError = () => {
+    flushStreamBytes();
     if (!mediaUrl || blockedMessage) return;
     if (retriedUrlRef.current === mediaUrl) {
       setIsRecovering(false);
@@ -318,9 +352,9 @@ export function VideoStage({
               <span /><span /><span /><span /><span />
             </div>
             <div className="audio-meta">
-              <span className="pill pill--accent">Audio-Only Mode</span>
+              <span className="pill pill--accent">Audio-Only</span>
               <h2 className="audio-title">{lecture.title}</h2>
-              <p className="audio-sub tabular-nums">{formatDuration(lecture.durationSeconds)} · {formatBytes(variant.sizeBytes)}</p>
+              <p className="audio-sub tabular-nums">No video — lowest data · {formatDuration(lecture.durationSeconds)} · {formatBytes(variant.sizeBytes)}</p>
             </div>
             <audio ref={audioRef} className="audio-element" {...sharedMediaProps} />
           </div>
@@ -377,7 +411,7 @@ export function VideoStage({
               aria-label="Stream quality"
             >
               {sortedVariants.map((v) => (
-                <option key={v.quality} value={v.quality}>{QUALITY_LABELS[v.quality]} · {formatBytes(v.sizeBytes)}</option>
+                <option key={v.quality} value={v.quality}>{formatQualityLabel(v.quality)} · {formatBytes(v.sizeBytes)}</option>
               ))}
             </select>
           </label>
@@ -405,7 +439,7 @@ export function VideoStage({
             className={`control-toggle${isAudioOnly ? ' control-toggle--active' : ''}`}
             onClick={() => { if (hasAudioVariant) { prepareSwitch(); onToggleAudioOnly(); } }}
             disabled={!hasAudioVariant}
-            title={hasAudioVariant ? 'Switch between video and audio-only playback' : 'Audio-only variant is not available for this lecture'}
+            title={hasAudioVariant ? 'Switch between video and Audio-Only playback' : 'Audio-Only is not available for this lecture'}
           >
             Audio-Only
           </button>
@@ -419,11 +453,11 @@ export function VideoStage({
 
         <div className="controls-group controls-group--right">
           {demoTtlActive && ttlRemaining !== null && (
-            <span className={`pill tabular-nums${ttlRemaining <= 10 ? ' pill--warn' : ' pill--muted'}`} title="Demo signed URL time remaining before expiry">
+            <span className={`pill tabular-nums${ttlRemaining <= 10 ? ' pill--warn' : ' pill--muted'}`} title="Signed URL time remaining before expiry">
               URL TTL {ttlRemaining}s
             </span>
           )}
-          <span className="size-readout tabular-nums">{formatBytes(variant.sizeBytes)}</span>
+          <span className="size-readout tabular-nums">{formatQualityLabel(quality)} · {formatBytes(variant.sizeBytes)}</span>
           {!isAudioOnly && (
             <button
               type="button"

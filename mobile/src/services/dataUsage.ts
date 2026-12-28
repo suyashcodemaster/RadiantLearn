@@ -6,6 +6,14 @@ const GB = 1024 * 1024 * 1024;
 const QUALITY_ORDER: readonly QualityOption[] = ['audio', '360p', '480p', '720p', '1080p'];
 
 let updateQueue: Promise<unknown> = Promise.resolve();
+const dataUsageListeners = new Set<(state: DataUsageState) => void>();
+
+export function subscribeDataUsage(listener: (state: DataUsageState) => void): () => void {
+  dataUsageListeners.add(listener);
+  return () => {
+    dataUsageListeners.delete(listener);
+  };
+}
 
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 MB';
@@ -14,8 +22,13 @@ export function formatBytes(bytes: number): string {
   return mb < 0.1 ? '< 0.1 MB' : `${mb.toFixed(1)} MB`;
 }
 
-export function pickDefaultQuality(variants: LectureVariant[], isCellular: boolean): QualityOption | null {
+export function pickDefaultQuality(
+  variants: LectureVariant[],
+  isCellular: boolean,
+  preferred?: QualityOption,
+): QualityOption | null {
   if (variants.length === 0) return null;
+  if (preferred && variants.some((v) => v.quality === preferred)) return preferred;
   const target: QualityOption = isCellular ? '480p' : '720p';
   if (variants.some((v) => v.quality === target)) return target;
 
@@ -48,6 +61,7 @@ export function addDataUsage(lectureId: string, bytes: number, isCellular: boole
         byLectureBytes: { ...current.byLectureBytes, [lectureId]: (current.byLectureBytes[lectureId] ?? 0) + bytes },
       };
       await saveDataUsage(updated);
+      for (const listener of dataUsageListeners) listener(updated);
       return updated;
     });
   updateQueue = next;

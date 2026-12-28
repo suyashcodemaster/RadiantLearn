@@ -19,18 +19,29 @@ export interface LoginScreenProps {
 }
 
 export function LoginScreen({ onLoggedIn }: LoginScreenProps): React.JSX.Element {
+  const [mode, setMode] = useState<'signin' | 'signup'>('signin');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [infoMessage, setInfoMessage] = useState<string | null>(null);
   const [subscriptionExpired, setSubscriptionExpired] = useState(false);
   const submittingRef = useRef(false);
 
-  const handleSignIn = async (): Promise<void> => {
+  const switchMode = (next: 'signin' | 'signup'): void => {
+    if (loading || mode === next) return;
+    setMode(next);
+    setErrorMessage(null);
+    setInfoMessage(null);
+    setSubscriptionExpired(false);
+  };
+
+  const handleSubmit = async (): Promise<void> => {
     if (submittingRef.current) return;
     const trimmedEmail = email.trim();
     if (!trimmedEmail || !password) {
       setSubscriptionExpired(false);
+      setInfoMessage(null);
       setErrorMessage('Please enter both your email and password.');
       return;
     }
@@ -38,13 +49,26 @@ export function LoginScreen({ onLoggedIn }: LoginScreenProps): React.JSX.Element
     submittingRef.current = true;
     setLoading(true);
     setErrorMessage(null);
+    setInfoMessage(null);
     setSubscriptionExpired(false);
 
     try {
-      const { error: authError } = await supabase.auth.signInWithPassword({ email: trimmedEmail, password });
-      if (authError) {
-        setErrorMessage(authError.message || 'Sign-in failed. Please check your credentials.');
-        return;
+      if (mode === 'signup') {
+        const { data, error: signUpError } = await supabase.auth.signUp({ email: trimmedEmail, password });
+        if (signUpError) {
+          setErrorMessage(signUpError.message || 'Account creation failed. Please try again.');
+          return;
+        }
+        if (!data.session) {
+          setInfoMessage('Account created — check your email to confirm, then sign in.');
+          return;
+        }
+      } else {
+        const { error: authError } = await supabase.auth.signInWithPassword({ email: trimmedEmail, password });
+        if (authError) {
+          setErrorMessage(authError.message || 'Sign-in failed. Please check your credentials.');
+          return;
+        }
       }
 
       await ensureUserEncryptionKey();
@@ -68,7 +92,7 @@ export function LoginScreen({ onLoggedIn }: LoginScreenProps): React.JSX.Element
         setSubscriptionExpired(true);
         setErrorMessage('Your subscription has expired. Please renew your RadiantLearn plan to unlock lectures.');
       } else {
-        setErrorMessage(err instanceof Error ? err.message : 'Unable to sign in right now. Please try again.');
+        setErrorMessage(err instanceof Error ? err.message : 'Unable to complete request. Please try again.');
       }
     } finally {
       submittingRef.current = false;
@@ -81,12 +105,36 @@ export function LoginScreen({ onLoggedIn }: LoginScreenProps): React.JSX.Element
       <KeyboardAvoidingView style={s.container} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
         <View style={s.brand}>
           <Text style={s.brandTitle}>RadiantLearn</Text>
-          <Text style={s.brandSub}>Offline-first study player with protected access</Text>
+          <Text style={s.brandSub}>Harvard CS50x — offline-first mobile classroom</Text>
         </View>
 
         <View style={s.card}>
-          <Text style={s.cardTitle}>Sign In</Text>
-          <Text style={s.cardHint}>Signing in activates this device as your single active learning device.</Text>
+          <View style={s.tabs}>
+            {(['signin', 'signup'] as const).map((tab) => (
+              <TouchableOpacity
+                key={tab}
+                style={[s.tab, mode === tab && s.tabActive]}
+                onPress={() => switchMode(tab)}
+                disabled={loading}
+              >
+                <Text style={[s.tabText, mode === tab && s.tabTextActive]}>
+                  {tab === 'signin' ? 'Sign In' : 'Create Account'}
+                </Text>
+              </TouchableOpacity>
+            ))}
+          </View>
+
+          <Text style={s.cardHint}>
+            {mode === 'signin'
+              ? 'Sign in to access CS50x lectures and sync offline downloads on this device.'
+              : 'Create your CS50x student account to stream lectures and track your progress.'}
+          </Text>
+
+          {infoMessage ? (
+            <View style={[s.banner, s.bannerInfo]}>
+              <Text style={s.infoText}>{infoMessage}</Text>
+            </View>
+          ) : null}
 
           {errorMessage ? (
             <View style={[s.banner, subscriptionExpired ? s.bannerWarn : s.bannerErr]}>
@@ -124,17 +172,21 @@ export function LoginScreen({ onLoggedIn }: LoginScreenProps): React.JSX.Element
               autoCorrect={false}
               editable={!loading}
               returnKeyType="done"
-              onSubmitEditing={() => { void handleSignIn(); }}
+              onSubmitEditing={() => { void handleSubmit(); }}
             />
           </View>
 
           <TouchableOpacity
             style={[s.btn, loading && s.btnDisabled]}
-            onPress={() => { void handleSignIn(); }}
+            onPress={() => { void handleSubmit(); }}
             disabled={loading}
             activeOpacity={0.8}
           >
-            {loading ? <ActivityIndicator color="#0F172A" /> : <Text style={s.btnText}>Sign In</Text>}
+            {loading ? (
+              <ActivityIndicator color="#0F172A" />
+            ) : (
+              <Text style={s.btnText}>{mode === 'signin' ? 'Sign In' : 'Create Account'}</Text>
+            )}
           </TouchableOpacity>
         </View>
       </KeyboardAvoidingView>
@@ -149,11 +201,17 @@ const s = StyleSheet.create({
   brandTitle: { fontSize: 32, fontWeight: '800', color: '#F8FAFC', letterSpacing: 0.4 },
   brandSub: { marginTop: 6, fontSize: 14, color: '#94A3B8', textAlign: 'center' },
   card: { backgroundColor: '#1E293B', borderRadius: 16, borderWidth: 1, borderColor: '#334155', padding: 20 },
-  cardTitle: { fontSize: 20, fontWeight: '700', color: '#F8FAFC' },
-  cardHint: { marginTop: 4, marginBottom: 16, fontSize: 13, lineHeight: 18, color: '#94A3B8' },
+  tabs: { flexDirection: 'row', backgroundColor: '#0F172A', borderRadius: 10, padding: 3, marginBottom: 12, borderWidth: 1, borderColor: '#334155' },
+  tab: { flex: 1, paddingVertical: 8, borderRadius: 8, alignItems: 'center' },
+  tabActive: { backgroundColor: '#1E293B', borderWidth: 1, borderColor: '#38BDF8' },
+  tabText: { fontSize: 13, fontWeight: '600', color: '#94A3B8' },
+  tabTextActive: { color: '#F8FAFC' },
+  cardHint: { marginBottom: 16, fontSize: 13, lineHeight: 18, color: '#94A3B8' },
   banner: { marginBottom: 14, padding: 12, borderRadius: 10, borderWidth: 1 },
+  bannerInfo: { backgroundColor: 'rgba(56, 189, 248, 0.14)', borderColor: 'rgba(56, 189, 248, 0.45)' },
   bannerErr: { backgroundColor: 'rgba(239, 68, 68, 0.14)', borderColor: 'rgba(239, 68, 68, 0.45)' },
   bannerWarn: { backgroundColor: 'rgba(245, 158, 11, 0.15)', borderColor: 'rgba(245, 158, 11, 0.55)' },
+  infoText: { fontSize: 13, lineHeight: 18, color: '#BAE6FD' },
   errText: { fontSize: 13, lineHeight: 18, color: '#FCA5A5' },
   warnTitle: { fontSize: 14, fontWeight: '700', color: '#FCD34D', marginBottom: 4 },
   warnText: { fontSize: 13, lineHeight: 18, color: '#FDE68A' },

@@ -153,11 +153,14 @@ export async function requireAuth(
     return null;
   }
 
-  const { data: profile, error: profileError } = await admin
-    .from('profiles')
-    .select('id, subscription_status, subscription_expires_at, active_device_id')
-    .eq('id', userData.user.id)
-    .maybeSingle<ProfileRow>();
+  const fetchProfile = () =>
+    admin
+      .from('profiles')
+      .select('id, subscription_status, subscription_expires_at, active_device_id')
+      .eq('id', userData.user.id)
+      .maybeSingle<ProfileRow>();
+
+  let { data: profile, error: profileError } = await fetchProfile();
   if (profileError) {
     console.error('Failed to fetch user profile:', profileError.message);
     sendJson(res, 500, { error: 'Failed to load user profile', code: 'PROFILE_LOAD_FAILED', serverTime });
@@ -166,6 +169,32 @@ export async function requireAuth(
 
   const nowMs = Date.now();
   const currentServerTime = new Date(nowMs).toISOString();
+
+  if (!profile && process.env.ALLOW_OPEN_SIGNUP?.trim() !== 'false') {
+    const { error: insertError } = await admin.from('profiles').insert({
+      id: userData.user.id,
+      email: userData.user.email ?? '',
+      subscription_status: 'active',
+      subscription_expires_at: new Date(nowMs + 365 * 86_400_000).toISOString(),
+      active_device_id: deviceId,
+    });
+    if (!insertError) {
+      return { userId: userData.user.id, deviceId };
+    }
+    if (insertError.code !== '23505') {
+      console.error('Failed to create user profile:', insertError.message);
+      sendJson(res, 500, { error: 'Failed to create user profile', code: 'PROFILE_CREATE_FAILED', serverTime: currentServerTime });
+      return null;
+    }
+
+    ({ data: profile, error: profileError } = await fetchProfile());
+    if (profileError) {
+      console.error('Failed to refetch user profile:', profileError.message);
+      sendJson(res, 500, { error: 'Failed to load user profile', code: 'PROFILE_LOAD_FAILED', serverTime: currentServerTime });
+      return null;
+    }
+  }
+
   const expiresAtMs = profile?.subscription_expires_at
     ? Date.parse(profile.subscription_expires_at)
     : Number.NaN;

@@ -13,6 +13,7 @@ import {
   View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import type { QualityOption } from '../../../shared/contracts';
 import { DEFAULT_DAILY_CAP_MB } from '../config';
 import {
   clearDebugLogs,
@@ -29,7 +30,7 @@ import {
   type DataUsageState,
   type UserSettings,
 } from '../lib/storage';
-import { formatBytes } from '../services/dataUsage';
+import { formatBytes, subscribeDataUsage } from '../services/dataUsage';
 import { secureLogout } from '../services/protection';
 
 export interface SettingsScreenProps {
@@ -41,11 +42,22 @@ const MIN_CAP_MB = 50;
 const MAX_CAP_MB = 50_000;
 const MB = 1024 * 1024;
 const MONO = Platform.select({ ios: 'Menlo', android: 'monospace' });
+const QUALITY_OPTIONS: readonly QualityOption[] = ['audio', '360p', '480p', '720p', '1080p'];
+const QUALITY_LABELS: Record<QualityOption, string> = {
+  audio: 'Audio-Only',
+  '360p': '360p',
+  '480p': '480p',
+  '720p': '720p',
+  '1080p': '1080p',
+};
 
 export function SettingsScreen({ onLoggedOut, onBack }: SettingsScreenProps): React.JSX.Element {
   const [settings, setSettings] = useState<UserSettings>({
     wifiOnlyDownloads: true,
     dailyCellularCapMb: DEFAULT_DAILY_CAP_MB,
+    defaultWifiQuality: '720p',
+    defaultCellularQuality: '480p',
+    showDailyDataBar: true,
     demoUrlTtlSeconds: null,
     demoLeaseMinutes: null,
     demoSubscriptionExpired: false,
@@ -63,6 +75,7 @@ export function SettingsScreen({ onLoggedOut, onBack }: SettingsScreenProps): Re
 
   useEffect(() => {
     const unsubLogs = subscribeDebugLogs(setLogs);
+    const unsubUsage = subscribeDataUsage(setDataUsage);
     void (async () => {
       const [loaded, usage, cached] = await Promise.all([getSettings(), getDataUsage(), getCachedLectures()]);
       setSettings(loaded);
@@ -70,7 +83,10 @@ export function SettingsScreen({ onLoggedOut, onBack }: SettingsScreenProps): Re
       setDataUsage(usage);
       setLectureTitles(Object.fromEntries(cached.map((l) => [l.id, l.title])));
     })();
-    return unsubLogs;
+    return () => {
+      unsubLogs();
+      unsubUsage();
+    };
   }, []);
 
   const updateSetting = async (partial: Partial<UserSettings>): Promise<void> => {
@@ -161,7 +177,49 @@ export function SettingsScreen({ onLoggedOut, onBack }: SettingsScreenProps): Re
 
       <ScrollView contentContainerStyle={s.content}>
         <View style={s.card}>
-          <Text style={s.sectionTitle}>Downloads &amp; Data</Text>
+          <Text style={s.sectionTitle}>Playback &amp; Data Preferences</Text>
+
+          <Text style={s.rowLabel}>Default Wi-Fi Quality</Text>
+          <View style={s.qualityChips}>
+            {QUALITY_OPTIONS.map((q) => (
+              <TouchableOpacity
+                key={`wifi-${q}`}
+                style={[s.chip, settings.defaultWifiQuality === q && s.chipActive]}
+                onPress={() => { void updateSetting({ defaultWifiQuality: q }); }}
+              >
+                <Text style={[s.chipText, settings.defaultWifiQuality === q && s.chipTextActive]}>
+                  {QUALITY_LABELS[q]}
+                </Text>
+              </TouchableOpacity>
+            ))}
+          </View>
+
+          <View style={s.divider} />
+
+          <Text style={s.rowLabel}>Default Cellular Quality</Text>
+          <View style={s.qualityChips}>
+            {QUALITY_OPTIONS.map((q) => (
+              <TouchableOpacity
+                key={`cell-${q}`}
+                style={[s.chip, settings.defaultCellularQuality === q && s.chipActive]}
+                onPress={() => { void updateSetting({ defaultCellularQuality: q }); }}
+              >
+                <Text style={[s.chipText, settings.defaultCellularQuality === q && s.chipTextActive]}>
+                  {QUALITY_LABELS[q]}
+                </Text>
+              </TouchableOpacity>
+            ))}
+          </View>
+
+          <View style={s.divider} />
+
+          {renderToggle(
+            'Show Daily Data Bar',
+            'Show today’s data usage bar at the top of the course list and player.',
+            settings.showDailyDataBar,
+            (v) => { void updateSetting({ showDailyDataBar: v }); },
+          )}
+          <View style={s.divider} />
           {renderToggle(
             'Wi-Fi-only downloads',
             'Pause downloads automatically if Wi-Fi disconnects.',
@@ -355,6 +413,7 @@ const s = StyleSheet.create({
   accordionBody: { marginTop: 14 },
   logToolbar: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap', marginBottom: 10 },
   chipRow: { flexDirection: 'row', gap: 6 },
+  qualityChips: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 8 },
   chip: { paddingHorizontal: 10, paddingVertical: 5, borderRadius: 999, backgroundColor: '#0F172A', borderWidth: 1, borderColor: '#334155' },
   chipActive: { borderColor: '#38BDF8', backgroundColor: 'rgba(56, 189, 248, 0.16)' },
   chipText: { fontSize: 11, fontWeight: '600', color: '#94A3B8' },

@@ -1,17 +1,26 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import type { Session } from '@supabase/supabase-js';
 import type { Lecture, QualityOption } from '../../shared/contracts';
-import { VideoStage } from './VideoStage';
+import { EducatorsPage } from './EducatorsPage';
 import { HomePage } from './HomePage';
+import { LoginPage } from './LoginPage';
+import { VideoStage } from './VideoStage';
 import {
-  ApiError, clearUserWebData, fetchLectures, findActiveCueIndex, formatDuration,
-  getActiveLectureId, getAllLectureProgress, getWebSettings, isSupabaseConfigured,
-  parseSrt, pickDefaultQuality, saveActiveLectureId, saveLectureProgress, saveWebSettings,
-  signLectureUrl, supabase, supabaseConfigError,
-  type LectureProgress, type TranscriptCue, type WebSettings,
+  ApiError, QUALITY_ORDER, addDailyStreamBytes, clearUserWebData, fetchLectures, findActiveCueIndex,
+  formatBytes, formatDuration, formatQualityLabel, getActiveLectureId, getAllLectureProgress,
+  getDailyUsage, getWebSettings, isCellularConnection, isSupabaseConfigured, parseSrt,
+  pickDefaultQuality, saveActiveLectureId, saveLectureProgress, saveWebSettings, signLectureUrl,
+  supabase, supabaseConfigError,
+  type DailyUsageState, type LectureProgress, type TranscriptCue, type WebSettings,
 } from './lib';
 
 type AuthGateCode = 'SUBSCRIPTION_EXPIRED' | 'SESSION_ACTIVE_ELSEWHERE' | null;
+type AppRoute = '/' | '/educators' | '/login' | '/classroom';
+
+const normalizeRoute = (pathname: string): AppRoute => {
+  const clean = pathname.replace(/\/+$/, '') || '/';
+  return clean === '/educators' || clean === '/login' || clean === '/classroom' ? clean : '/';
+};
 
 const BrandMark = () => (
   <span className="brand-mark" aria-hidden="true">
@@ -20,12 +29,15 @@ const BrandMark = () => (
 );
 
 export function App() {
+  const [route, setRoute] = useState<AppRoute>(() => normalizeRoute(window.location.pathname));
   const [session, setSession] = useState<Session | null>(null);
   const [authReady, setAuthReady] = useState(!isSupabaseConfigured);
+  const [authMode, setAuthMode] = useState<'signin' | 'signup'>('signin');
   const [emailInput, setEmailInput] = useState('');
   const [passwordInput, setPasswordInput] = useState('');
   const [loginBusy, setLoginBusy] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
+  const [loginNotice, setLoginNotice] = useState<string | null>(null);
 
   const [lectures, setLectures] = useState<Lecture[]>([]);
   const [lecturesLoading, setLecturesLoading] = useState(false);
@@ -52,6 +64,7 @@ export function App() {
   const [currentTime, setCurrentTime] = useState(0);
   const [progressMap, setProgressMap] = useState<Record<string, LectureProgress>>(getAllLectureProgress);
   const [settings, setSettings] = useState<WebSettings>(getWebSettings);
+  const [dailyUsage, setDailyUsage] = useState<DailyUsageState>(getDailyUsage);
   const [budgetDraft, setBudgetDraft] = useState(() => String(getWebSettings().dailyBudgetMb));
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [sidebarTab, setSidebarTab] = useState<'lectures' | 'transcript'>('lectures');
@@ -71,6 +84,34 @@ export function App() {
 
   const userEmail = session?.user?.email ?? 'student';
   const accessToken = session?.access_token ?? null;
+  const preferredQuality: QualityOption = isCellularConnection() ? settings.defaultCellularQuality : settings.defaultWifiQuality;
+
+  const navigate = useCallback((target: string, replace = false) => {
+    const [rawPath = '/', hash] = target.split('#');
+    const nextRoute = normalizeRoute(rawPath || '/');
+    const nextUrl = hash ? `${nextRoute}#${hash}` : nextRoute;
+    if (replace) window.history.replaceState({}, '', nextUrl);
+    else if (window.location.pathname + window.location.hash !== nextUrl) window.history.pushState({}, '', nextUrl);
+    setRoute(nextRoute);
+    if (nextRoute !== '/login') { setLoginError(null); setLoginNotice(null); }
+    if (hash) {
+      window.setTimeout(() => document.getElementById(hash)?.scrollIntoView({ behavior: 'smooth' }), 45);
+    } else {
+      window.scrollTo({ top: 0, behavior: 'auto' });
+    }
+  }, []);
+
+  useEffect(() => {
+    const onPop = () => setRoute(normalizeRoute(window.location.pathname));
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, []);
+
+  useEffect(() => {
+    if (!authReady) return;
+    if (!session && route === '/classroom') navigate('/login', true);
+    else if (session && route === '/login') navigate('/classroom', true);
+  }, [authReady, navigate, route, session]);
 
   const playableLectures = useMemo(() => lectures.filter((l) => l.variants.length > 0), [lectures]);
   const activeLecture = useMemo(
@@ -85,9 +126,9 @@ export function App() {
     if (byExplicit) return byExplicit;
     const bySaved = saved && activeLecture.variants.find((v) => v.quality === saved);
     if (bySaved) return bySaved;
-    const fallback = pickDefaultQuality(activeLecture.variants);
+    const fallback = pickDefaultQuality(activeLecture.variants, preferredQuality);
     return activeLecture.variants.find((v) => v.quality === fallback) ?? activeLecture.variants[0] ?? null;
-  }, [activeLecture, progressMap, selectedQualityState]);
+  }, [activeLecture, preferredQuality, progressMap, selectedQualityState]);
 
   const activeIdx = activeLecture ? playableLectures.findIndex((l) => l.id === activeLecture.id) : -1;
   const prevLecture = activeIdx > 0 ? playableLectures[activeIdx - 1] : null;
@@ -105,7 +146,7 @@ export function App() {
   const isSessionConflict = authGateCode === 'SESSION_ACTIVE_ELSEWHERE';
   const blockedMessage = isSubscriptionBlocked
     ? isDemoExpired
-      ? 'Subscription Expired (simulated). Turn off the demo toggle in Settings to resume playback.'
+      ? 'Subscription Expired (simulated). Turn off the option in Developer Options to resume playback.'
       : 'Your subscription has expired. Renew your plan or sign out to switch accounts.'
     : isSessionConflict
       ? 'This account is active in another browser or device. Choose "Use this browser instead" to resume here.'
@@ -203,9 +244,9 @@ export function App() {
     saveActiveLectureId(activeLecture.id);
     const saved = progressMap[activeLecture.id];
     const chosen = saved && activeLecture.variants.some((v) => v.quality === saved.lastQuality)
-      ? saved.lastQuality : pickDefaultQuality(activeLecture.variants);
+      ? saved.lastQuality : pickDefaultQuality(activeLecture.variants, preferredQuality);
     if (chosen) setSelectedQualityState({ lectureId: activeLecture.id, quality: chosen });
-    setLastVideoQuality(chosen && chosen !== 'audio' ? chosen : pickDefaultQuality(activeLecture.variants.filter((v) => v.quality !== 'audio')));
+    setLastVideoQuality(chosen && chosen !== 'audio' ? chosen : pickDefaultQuality(activeLecture.variants.filter((v) => v.quality !== 'audio'), preferredQuality));
     setCurrentTime(saved?.positionSeconds ?? 0);
     setTranscriptQuery('');
     setTranscriptError(null);
@@ -239,7 +280,7 @@ export function App() {
       return true;
     } catch (err) {
       if ((err instanceof DOMException && err.name === 'AbortError') || signUrlReqIdRef.current !== requestId) return false;
-      if (!applyApiGateError(err)) setUrlError(err instanceof Error ? err.message : 'Unable to sign lecture stream URL.');
+      if (!applyApiGateError(err)) setUrlError(err instanceof Error ? err.message : 'Unable to load lecture stream.');
       return false;
     } finally {
       if (signUrlReqIdRef.current === requestId) { signUrlAbortRef.current = null; setUrlLoading(false); }
@@ -247,16 +288,16 @@ export function App() {
   }, [applyApiGateError]);
 
   useEffect(() => {
-    if (!accessToken || !activeLecture || !activeVariant || isSubscriptionBlocked || isSessionConflict) {
+    if (route !== '/classroom' || !accessToken || !activeLecture || !activeVariant || isSubscriptionBlocked || isSessionConflict) {
       cancelPendingSignUrl();
       return;
     }
     void requestSignedStream(activeLecture, activeVariant.quality, accessToken, settings.demoUrlTtlSeconds);
     return cancelPendingSignUrl;
-  }, [accessToken, activeLecture?.id, activeVariant?.quality, settings.demoUrlTtlSeconds, isSubscriptionBlocked, isSessionConflict, cancelPendingSignUrl, requestSignedStream]);
+  }, [route, accessToken, activeLecture?.id, activeVariant?.quality, settings.demoUrlTtlSeconds, isSubscriptionBlocked, isSessionConflict, cancelPendingSignUrl, requestSignedStream]);
 
   useEffect(() => {
-    if (!activeLecture?.hasCaptions || !captionsUrl || isSubscriptionBlocked) {
+    if (route !== '/classroom' || !activeLecture?.hasCaptions || !captionsUrl || isSubscriptionBlocked) {
       if (!activeLecture?.hasCaptions) { setCues([]); setTranscriptError(null); }
       return;
     }
@@ -291,7 +332,7 @@ export function App() {
       }
     })();
     return () => { active = false; controller.abort(); };
-  }, [accessToken, activeLecture?.hasCaptions, activeLecture?.id, activeVariant?.quality, applyApiGateError, captionsUrl, isSubscriptionBlocked, settings.demoUrlTtlSeconds]);
+  }, [route, accessToken, activeLecture?.hasCaptions, activeLecture?.id, activeVariant?.quality, applyApiGateError, captionsUrl, isSubscriptionBlocked, settings.demoUrlTtlSeconds]);
 
   useEffect(() => {
     if (sidebarOpen && sidebarTab === 'transcript' && !transcriptQuery.trim() && activeCueElRef.current && transcriptListRef.current) {
@@ -315,25 +356,43 @@ export function App() {
     return () => { document.removeEventListener('mousedown', onPointer); window.removeEventListener('keydown', onKey); };
   }, [settingsOpen]);
 
-  const handleLoginSubmit = async (e: FormEvent<HTMLFormElement>) => {
+  const handleAuthSubmit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (!supabase || loginSubmittingRef.current) return;
-    if (!emailInput.trim() || !passwordInput) { setLoginError('Enter both email and password.'); return; }
+    const email = emailInput.trim();
+    if (!email || !passwordInput) { setLoginError('Enter both email and password.'); return; }
     loginSubmittingRef.current = true;
     setLoginBusy(true);
     setLoginError(null);
+    setLoginNotice(null);
     setAuthGateCode(null);
     setAuthGateMessage(null);
     try {
       skipNextSignedInRef.current = true;
-      const { data, error } = await supabase.auth.signInWithPassword({ email: emailInput.trim(), password: passwordInput });
+      if (authMode === 'signup') {
+        const { data, error } = await supabase.auth.signUp({ email, password: passwordInput });
+        if (error) { skipNextSignedInRef.current = false; setLoginError(error.message); return; }
+        setPasswordInput('');
+        if (!data.session) {
+          skipNextSignedInRef.current = false;
+          setLoginNotice('Account created — check your email to confirm, then sign in.');
+          return;
+        }
+        setSession(data.session);
+        await loadCourseCatalog(data.session.access_token, true);
+        navigate('/classroom', true);
+        return;
+      }
+
+      const { data, error } = await supabase.auth.signInWithPassword({ email, password: passwordInput });
       if (error || !data.session) { skipNextSignedInRef.current = false; setLoginError(error?.message ?? 'Invalid email or password.'); return; }
       setSession(data.session);
       setPasswordInput('');
       await loadCourseCatalog(data.session.access_token, true);
+      navigate('/classroom', true);
     } catch (err) {
       skipNextSignedInRef.current = false;
-      setLoginError(err instanceof Error ? err.message : 'Sign-in failed.');
+      setLoginError(err instanceof Error ? err.message : 'Authentication failed.');
     } finally {
       setLoginBusy(false);
       loginSubmittingRef.current = false;
@@ -347,6 +406,7 @@ export function App() {
     const reset = getWebSettings();
     setProgressMap({});
     setSettings(reset);
+    setDailyUsage(getDailyUsage());
     setBudgetDraft(String(reset.dailyBudgetMb));
     setActiveLectureId(null);
     setSelectedQualityState(null);
@@ -356,6 +416,7 @@ export function App() {
     latestProgressRef.current = null;
     if (supabase) await supabase.auth.signOut({ scope: 'local' });
     setSession(null);
+    navigate('/', true);
   };
 
   const handleSelectLecture = (lecture: Lecture) => {
@@ -384,12 +445,12 @@ export function App() {
     if (!activeLecture || !activeVariant) return;
     if (activeVariant.quality === 'audio') {
       const target = lastVideoQuality && activeLecture.variants.some((v) => v.quality === lastVideoQuality)
-        ? lastVideoQuality : pickDefaultQuality(activeLecture.variants.filter((v) => v.quality !== 'audio'));
+        ? lastVideoQuality : pickDefaultQuality(activeLecture.variants.filter((v) => v.quality !== 'audio'), preferredQuality);
       if (target) handleSelectQuality(target);
     } else if (activeLecture.variants.some((v) => v.quality === 'audio')) {
       handleSelectQuality('audio');
     }
-  }, [activeLecture, activeVariant, handleSelectQuality, lastVideoQuality]);
+  }, [activeLecture, activeVariant, handleSelectQuality, lastVideoQuality, preferredQuality]);
 
   const handleTimeUpdate = useCallback((time: number, duration: number, playbackRate: number) => {
     if (!activeLecture || !activeVariant) return;
@@ -405,6 +466,10 @@ export function App() {
     if (Date.now() - lastSavedAtRef.current >= 2000) { persistProgressNow(activeLecture.id, progress); lastSavedAtRef.current = Date.now(); }
   }, [activeLecture, activeVariant, persistProgressNow]);
 
+  const handleStreamBytes = useCallback((deltaBytes: number) => {
+    setDailyUsage(addDailyStreamBytes(deltaBytes));
+  }, []);
+
   const refreshActiveStream = useCallback(async () => {
     if (!accessToken || !activeLecture || !activeVariant || isSubscriptionBlocked) return false;
     return requestSignedStream(activeLecture, activeVariant.quality, accessToken, settings.demoUrlTtlSeconds);
@@ -416,34 +481,51 @@ export function App() {
 
   const handleRegisterSeek = useCallback((fn: ((seconds: number) => void) | null) => { seekFnRef.current = fn; }, []);
 
+  // Public routes
+  if (route === '/') {
+    return <HomePage brandMark={<BrandMark />} isSignedIn={Boolean(session)} onNavigate={navigate} />;
+  }
+  if (route === '/educators') {
+    return <EducatorsPage brandMark={<BrandMark />} isSignedIn={Boolean(session)} onNavigate={navigate} />;
+  }
+
   if (!authReady) {
     return <div className="centered-screen"><div className="loading-inline"><span className="spinner" aria-hidden="true" /><span>Loading RadiantLearn…</span></div></div>;
   }
 
-  if (!isSupabaseConfigured || !session) {
+  if (!isSupabaseConfigured || !session || route === '/login') {
     return (
-      <HomePage
+      <LoginPage
         brandMark={<BrandMark />}
+        mode={authMode}
         emailInput={emailInput}
         passwordInput={passwordInput}
         loginBusy={loginBusy}
         loginError={loginError}
+        loginNotice={loginNotice}
         isSupabaseConfigured={isSupabaseConfigured}
         supabaseConfigError={supabaseConfigError}
+        onModeChange={(m) => { setAuthMode(m); setLoginError(null); setLoginNotice(null); }}
         onEmailChange={setEmailInput}
         onPasswordChange={setPasswordInput}
-        onSubmit={handleLoginSubmit}
+        onSubmit={handleAuthSubmit}
+        onNavigate={navigate}
       />
     );
   }
 
   const activeSaved = activeLecture ? progressMap[activeLecture.id] : undefined;
+  const budgetBytes = settings.dailyBudgetMb * 1024 * 1024;
+  const dailyRatio = budgetBytes > 0 ? Math.min(1, dailyUsage.usedBytes / budgetBytes) : 0;
+  const dailyExceeded = dailyUsage.usedBytes > budgetBytes;
 
   return (
     <div className="app-shell">
       <header className="app-header">
         <div className="header-left">
-          <div className="header-brand"><BrandMark /><span className="brand-name">RadiantLearn</span></div>
+          <a href="/" className="header-brand header-brand-link" onClick={(e) => { e.preventDefault(); navigate('/'); }}>
+            <BrandMark /><span className="brand-name">RadiantLearn</span>
+          </a>
           {activeLecture && <><span className="header-divider" aria-hidden="true" /><span className="header-lecture-title" title={activeLecture.title}>{activeLecture.title}</span></>}
         </div>
 
@@ -460,25 +542,52 @@ export function App() {
             </button>
 
             {settingsOpen && (
-              <div className="popover" role="dialog" aria-label="Settings and demo controls">
-                <div className="popover-header"><h3>Settings &amp; Demo Controls</h3><span className="popover-email">{userEmail}</span></div>
+              <div className="popover" role="dialog" aria-label="Classroom settings">
+                <div className="popover-header"><h3>Settings</h3><span className="popover-email">{userEmail}</span></div>
+
+                <div className="popover-grid">
+                  <label className="popover-row popover-row--column">
+                    <span className="popover-label">Default Wi-Fi quality</span>
+                    <select className="control-select" value={settings.defaultWifiQuality} onChange={(e) => updateSettings({ defaultWifiQuality: e.target.value as QualityOption })}>
+                      {QUALITY_ORDER.map((q) => <option key={q} value={q}>{formatQualityLabel(q)}</option>)}
+                    </select>
+                  </label>
+                  <label className="popover-row popover-row--column">
+                    <span className="popover-label">Default Cellular quality</span>
+                    <select className="control-select" value={settings.defaultCellularQuality} onChange={(e) => updateSettings({ defaultCellularQuality: e.target.value as QualityOption })}>
+                      {QUALITY_ORDER.map((q) => <option key={q} value={q}>{formatQualityLabel(q)}</option>)}
+                    </select>
+                  </label>
+                </div>
+
                 <label className="popover-row popover-row--column">
-                  <span className="popover-label">Daily data budget (MB)</span>
+                  <span className="popover-label">Daily streaming data budget (MB)</span>
                   <input
                     type="number" min={50} step={50} className="input input--sm tabular-nums" value={budgetDraft}
                     onChange={(e) => { setBudgetDraft(e.target.value); const v = Number(e.target.value); if (Number.isFinite(v) && v >= 50) updateSettings({ dailyBudgetMb: Math.round(v) }); }}
                     onBlur={() => { const v = Number(budgetDraft); const c = Number.isFinite(v) && v >= 50 ? Math.round(v) : settings.dailyBudgetMb; setBudgetDraft(String(c)); updateSettings({ dailyBudgetMb: c }); }}
                   />
                 </label>
+
                 <label className="popover-row switch-row">
-                  <span><span className="popover-label">30s Demo URL TTL</span><span className="popover-help">Sign streams with a 30-second expiry to test mid-stream recovery</span></span>
-                  <input type="checkbox" className="switch-input" checked={settings.demoUrlTtlSeconds === 30} onChange={(e) => updateSettings({ demoUrlTtlSeconds: e.target.checked ? 30 : null })} />
+                  <span><span className="popover-label">Show daily data bar</span><span className="popover-help">Display today’s streaming total above the player</span></span>
+                  <input type="checkbox" className="switch-input" checked={settings.showDailyDataBar} onChange={(e) => updateSettings({ showDailyDataBar: e.target.checked })} />
                 </label>
-                <label className="popover-row switch-row">
-                  <span><span className="popover-label">Simulate Expired Subscription</span><span className="popover-help">Client-side demo flag showing the expired access banner</span></span>
-                  <input type="checkbox" className="switch-input" checked={settings.demoSubscriptionExpired} onChange={(e) => { if (e.target.checked) flushLatestProgress(); updateSettings({ demoSubscriptionExpired: e.target.checked }); }} />
-                </label>
-                <p className="popover-note">Note: Desktop browsers cannot block OS-level screenshots or screen recorders. RadiantLearn traces leaks with a moving user watermark and short-lived signed URLs.</p>
+
+                <details className="popover-details">
+                  <summary>Developer Options</summary>
+                  <div className="popover-details-body">
+                    <label className="popover-row switch-row">
+                      <span><span className="popover-label">30s URL TTL</span><span className="popover-help">Test mid-stream expiry recovery</span></span>
+                      <input type="checkbox" className="switch-input" checked={settings.demoUrlTtlSeconds === 30} onChange={(e) => updateSettings({ demoUrlTtlSeconds: e.target.checked ? 30 : null })} />
+                    </label>
+                    <label className="popover-row switch-row">
+                      <span><span className="popover-label">Simulate Expired Subscription</span><span className="popover-help">Preview the expired access banner locally</span></span>
+                      <input type="checkbox" className="switch-input" checked={settings.demoSubscriptionExpired} onChange={(e) => { if (e.target.checked) flushLatestProgress(); updateSettings({ demoSubscriptionExpired: e.target.checked }); }} />
+                    </label>
+                    <p className="popover-note">Desktop browsers cannot block OS-level screenshots or screen recorders. RadiantLearn traces leaks with a moving viewer watermark and short-lived signed URLs.</p>
+                  </div>
+                </details>
               </div>
             )}
           </div>
@@ -488,11 +597,24 @@ export function App() {
         </div>
       </header>
 
+      {settings.showDailyDataBar && (
+        <div className={`data-bar${dailyExceeded ? ' data-bar--warn' : ''}`} role="status" aria-live="polite">
+          <div className="data-bar-inner">
+            <span className="tabular-nums">
+              Today&apos;s streaming: <strong>{formatBytes(dailyUsage.usedBytes)}</strong> / {formatBytes(budgetBytes)}
+            </span>
+            <div className="data-bar-track" aria-hidden="true">
+              <div className="data-bar-fill" style={{ width: `${dailyRatio * 100}%` }} />
+            </div>
+          </div>
+        </div>
+      )}
+
       {isSubscriptionBlocked && (
         <div className="gate-banner gate-banner--danger" role="alert">
           <div className="gate-banner-copy">
             <strong>SUBSCRIPTION_EXPIRED</strong>
-            <span>{isDemoExpired ? 'Simulated subscription expiry is enabled. Disable the demo toggle to resume playback.' : (authGateMessage ?? 'Your subscription has expired. Renew your account to keep watching.')}</span>
+            <span>{isDemoExpired ? 'Simulated subscription expiry is enabled. Disable it in Developer Options to resume playback.' : (authGateMessage ?? 'Your subscription has expired. Renew your account to keep watching.')}</span>
           </div>
           <div className="gate-banner-actions">
             {isDemoExpired
@@ -538,7 +660,7 @@ export function App() {
                 expiresAt={mediaExpiresAt} demoTtlActive={settings.demoUrlTtlSeconds !== null}
                 onSelectQuality={handleSelectQuality} onToggleAudioOnly={handleToggleAudioOnly}
                 onToggleCaptions={() => setCaptionsEnabled((on) => !on)} onTimeUpdate={handleTimeUpdate}
-                onRetryUrl={refreshActiveStream} onRegisterSeek={handleRegisterSeek}
+                onStreamBytes={handleStreamBytes} onRetryUrl={refreshActiveStream} onRegisterSeek={handleRegisterSeek}
               />
 
               <section className="lecture-details">
@@ -597,6 +719,15 @@ export function App() {
                       const ratio = saved && dur > 0 ? Math.min(1, Math.max(0, saved.positionSeconds / dur)) : 0;
                       const watched = playable && ratio >= 0.95;
 
+                      const rowQuality = playable
+                        ? (lecture.id === activeLecture?.id && activeVariant
+                            ? activeVariant.quality
+                            : (saved && lecture.variants.some((v) => v.quality === saved.lastQuality)
+                                ? saved.lastQuality
+                                : pickDefaultQuality(lecture.variants, preferredQuality)))
+                        : null;
+                      const rowVariant = rowQuality ? lecture.variants.find((v) => v.quality === rowQuality) ?? lecture.variants[0] : null;
+
                       return (
                         <li key={lecture.id}>
                           {!playable ? (
@@ -607,7 +738,7 @@ export function App() {
                                   <span className="lecture-item-title">{lecture.title}</span>
                                   <span className="pill pill--muted">Coming soon</span>
                                 </div>
-                                {lecture.description && <p className="lecture-item-desc">{lecture.description}</p>}
+                                <p className="lecture-item-desc">Upcoming lecture — releasing soon</p>
                               </div>
                             </div>
                           ) : (
@@ -619,12 +750,17 @@ export function App() {
                                 <span className="lecture-item-title">{lecture.title}</span>
                                 <div className="lecture-item-meta tabular-nums">
                                   <span>{formatDuration(lecture.durationSeconds)}</span>
-                                  <span className="meta-dot">•</span>
-                                  <span>{lecture.variants.length} Q</span>
+                                  {rowVariant?.quality === 'audio' && <span className="pill pill--tiny">Audio-Only</span>}
                                   {lecture.hasCaptions && <span className="pill pill--tiny">CC</span>}
                                 </div>
                                 {ratio > 0 && <div className="progress-track" aria-hidden="true"><div className="progress-fill" style={{ width: `${ratio * 100}%` }} /></div>}
                               </div>
+                              {rowVariant && (
+                                <div className="lecture-item-right tabular-nums">
+                                  <span className="lecture-item-size">{formatBytes(rowVariant.sizeBytes)}</span>
+                                  <span className="lecture-item-q">{formatQualityLabel(rowVariant.quality)}</span>
+                                </div>
+                              )}
                             </button>
                           )}
                         </li>

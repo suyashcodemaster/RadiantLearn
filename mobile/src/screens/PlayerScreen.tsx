@@ -18,11 +18,18 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 
 import type { Lecture, QualityOption } from '../../../shared/contracts';
 import { Watermark } from '../components/Watermark';
-import { REWIND_AWAY_MS, REWIND_SECONDS } from '../config';
+import { DEFAULT_DAILY_CAP_MB, REWIND_AWAY_MS, REWIND_SECONDS } from '../config';
 import { ApiError, signLectureUrl } from '../lib/api';
 import { logDebug } from '../lib/debugLog';
-import { getDownloads, getProgress, getSettings, saveProgress } from '../lib/storage';
-import { addDataUsage } from '../services/dataUsage';
+import {
+  getDataUsage,
+  getDownloads,
+  getProgress,
+  getSettings,
+  saveProgress,
+  subscribeSettings,
+} from '../lib/storage';
+import { addDataUsage, formatBytes, subscribeDataUsage } from '../services/dataUsage';
 import { deleteDownloadedLecture, downloadLecture } from '../services/downloader';
 import {
   disableScreenProtection,
@@ -49,7 +56,7 @@ const USAGE_FLUSH_BYTES = 256 * 1024;
 const PROGRESS_SAVE_MS = 5000;
 const MAX_STREAM_REFRESHES = 3;
 
-const qLabel = (q: QualityOption) => (q === 'audio' ? 'Audio' : q);
+const qLabel = (q: QualityOption) => (q === 'audio' ? 'Audio-Only' : q);
 const isCell = (connected: boolean | null, type: NetInfoStateType) =>
   Boolean(connected && type === NetInfoStateType.cellular);
 
@@ -127,6 +134,9 @@ export function PlayerScreen({
   const [transcriptLoading, setTranscriptLoading] = useState(false);
   const [transcriptError, setTranscriptError] = useState<string | null>(null);
   const [cues, setCues] = useState<SrtCue[]>([]);
+  const [showDailyDataBar, setShowDailyDataBar] = useState(true);
+  const [dailyCapMb, setDailyCapMb] = useState(DEFAULT_DAILY_CAP_MB);
+  const [dailyUsedBytes, setDailyUsedBytes] = useState(0);
 
   const mountedRef = useRef(true);
   const appStateRef = useRef<AppStateStatus>(
@@ -323,6 +333,26 @@ export function PlayerScreen({
     const unsubNet = NetInfo.addEventListener((s) => {
       isCellularRef.current = isCell(s.isConnected, s.type);
     });
+    const unsubSettings = subscribeSettings((s) => {
+      if (!mountedRef.current) return;
+      setShowDailyDataBar(s.showDailyDataBar);
+      setDailyCapMb(s.dailyCellularCapMb);
+    });
+    const unsubUsage = subscribeDataUsage((u) => {
+      if (mountedRef.current) setDailyUsedBytes(u.dailyCellularBytes);
+    });
+    getSettings()
+      .then((s) => {
+        if (!mountedRef.current) return;
+        setShowDailyDataBar(s.showDailyDataBar);
+        setDailyCapMb(s.dailyCellularCapMb);
+      })
+      .catch((err) => console.warn('[player] Failed to read settings:', err));
+    getDataUsage()
+      .then((u) => {
+        if (mountedRef.current) setDailyUsedBytes(u.dailyCellularBytes);
+      })
+      .catch((err) => console.warn('[player] Failed to read data usage:', err));
     NetInfo.fetch()
       .then((s) => {
         isCellularRef.current = isCell(s.isConnected, s.type);
@@ -379,6 +409,8 @@ export function PlayerScreen({
       mountedRef.current = false;
       unsubCapture();
       unsubNet();
+      unsubSettings();
+      unsubUsage();
       appSub.remove();
       flushUsage();
       persistProgress();
@@ -662,6 +694,10 @@ export function PlayerScreen({
     return -1;
   }, [cues, displayTime]);
 
+  const dailyCapBytes = dailyCapMb * 1024 * 1024;
+  const dataFillRatio = dailyCapBytes > 0 ? Math.min(1, Math.max(0, dailyUsedBytes / dailyCapBytes)) : 0;
+  const overDailyBudget = dailyCapBytes > 0 && dailyUsedBytes > dailyCapBytes;
+
   return (
     <SafeAreaView style={styles.safeArea}>
       <View style={styles.header}>
@@ -691,6 +727,21 @@ export function PlayerScreen({
         )}
       </View>
 
+      {showDailyDataBar && (
+        <View style={styles.dataBarWrap}>
+          <View style={styles.dataBarHeader}>
+            <Text style={styles.dataBarText}>
+              Today&apos;s data: {formatBytes(dailyUsedBytes)} / {formatBytes(dailyCapBytes)}
+            </Text>
+            {overDailyBudget && <Text style={styles.dataBarWarn}>Over budget</Text>}
+          </View>
+          <View style={styles.dataBarTrack}>
+            <View style={[styles.dataBarFill, overDailyBudget && styles.dataBarFillWarn, { flex: dataFillRatio }]} />
+            <View style={{ flex: 1 - dataFillRatio }} />
+          </View>
+        </View>
+      )}
+
       <View style={styles.playerBox}>
         <VideoView
           player={player}
@@ -703,7 +754,7 @@ export function PlayerScreen({
 
         {audioOnly && !isCaptured && !errorMessage && (
           <View style={styles.audioCover}>
-            <Text style={styles.audioBadge}>AUDIO ONLY</Text>
+            <Text style={styles.audioBadge}>AUDIO-ONLY</Text>
             <Text style={styles.audioTitle} numberOfLines={2}>{lecture.title}</Text>
             <Text style={styles.audioMeta}>{formatTime(displayTime)} / {formatTime(displayDuration)} • {playbackRate}x</Text>
             <TouchableOpacity style={styles.audioPlayBtn} onPress={() => (isPlaying ? player.pause() : player.play())} accessibilityRole="button">
@@ -864,6 +915,13 @@ const styles = StyleSheet.create({
   ccBtn: { borderWidth: 1, borderColor: '#475569', borderRadius: 6, paddingHorizontal: 9, paddingVertical: 5, backgroundColor: '#1E293B' },
   ccText: { color: '#F8FAFC', fontSize: 12, fontWeight: '700' },
   ccSpacer: { width: 36 },
+  dataBarWrap: { paddingHorizontal: 14, paddingVertical: 8, backgroundColor: '#0F172A', borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: '#1E293B', gap: 5 },
+  dataBarHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  dataBarText: { color: '#CBD5E1', fontSize: 12, fontWeight: '600', fontVariant: ['tabular-nums'] },
+  dataBarWarn: { color: '#FBBF24', fontSize: 11, fontWeight: '700' },
+  dataBarTrack: { flexDirection: 'row', height: 4, borderRadius: 999, backgroundColor: '#1E293B', overflow: 'hidden' },
+  dataBarFill: { backgroundColor: '#6366F1', borderRadius: 999 },
+  dataBarFillWarn: { backgroundColor: '#F59E0B' },
   playerBox: { width: '100%', aspectRatio: 16 / 9, backgroundColor: '#000000', position: 'relative' },
   videoView: { width: '100%', height: '100%' },
   audioCover: { ...fill, ...center, backgroundColor: '#0F172A', paddingHorizontal: 24, zIndex: 10 },

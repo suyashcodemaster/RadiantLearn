@@ -22,7 +22,7 @@ const LABELS: Record<QualityOption, string> = {
   '1080p': '1080p',
 };
 const HINTS: Record<QualityOption, string> = {
-  audio: 'Lowest data usage, ideal for listening',
+  audio: 'Listen without video — lowest data',
   '360p': 'Compact video for slower networks',
   '480p': 'Balanced standard definition',
   '720p': 'Crisp HD for slides and formulas',

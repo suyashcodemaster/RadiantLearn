@@ -30,7 +30,7 @@ import {
   type LectureProgress,
   type UserSettings,
 } from '../lib/storage';
-import { formatBytes } from '../services/dataUsage';
+import { formatBytes, pickDefaultQuality, subscribeDataUsage } from '../services/dataUsage';
 import {
   deleteDownloadedLecture,
   downloadLecture,
@@ -60,9 +60,13 @@ const QUALITY_LABELS: Record<QualityOption, string> = {
   '1080p': '1080p',
 };
 
+const MB = 1024 * 1024;
 const DEFAULT_SETTINGS: UserSettings = {
   wifiOnlyDownloads: true,
   dailyCellularCapMb: DEFAULT_DAILY_CAP_MB,
+  defaultWifiQuality: '720p',
+  defaultCellularQuality: '480p',
+  showDailyDataBar: true,
   demoUrlTtlSeconds: null,
   demoLeaseMinutes: null,
   demoSubscriptionExpired: false,
@@ -181,6 +185,7 @@ export function CourseScreen({ onPlayLecture, onOpenSettings, onSessionConflict 
         .catch((err) => console.warn('Failed to re-check offline access:', err));
     });
     const unsubProg = subscribeProgress(setProgressMap);
+    const unsubUsage = subscribeDataUsage((u) => setUsedTodayBytes(u.dailyCellularBytes));
     const appSub = AppState.addEventListener('change', (st) => {
       if (st === 'active') void refreshLocalMeta();
     });
@@ -197,6 +202,7 @@ export function CourseScreen({ onPlayLecture, onOpenSettings, onSessionConflict 
       unsubDl();
       unsubSettings();
       unsubProg();
+      unsubUsage();
       appSub.remove();
     };
   }, [loadLectures, refreshLocalMeta]);
@@ -380,6 +386,9 @@ export function CourseScreen({ onPlayLecture, onOpenSettings, onSessionConflict 
 
   const renderLecture = ({ item: lecture }: { item: Lecture }): React.JSX.Element => {
     const isPlaceholder = lecture.variants.length === 0;
+    const preferredQ = isCellular ? settings.defaultCellularQuality : settings.defaultWifiQuality;
+    const defaultQ = pickDefaultQuality(lecture.variants, isCellular, preferredQ);
+    const defaultVariant = defaultQ ? lecture.variants.find((v) => v.quality === defaultQ) : undefined;
     const record = downloads[lecture.id];
     const progress = progressMap[lecture.id];
     const watchedRatio =
@@ -399,11 +408,20 @@ export function CourseScreen({ onPlayLecture, onOpenSettings, onSessionConflict 
           {isPlaceholder ? (
             <View style={s.soonBadge}><Text style={s.soonText}>Coming soon</Text></View>
           ) : (
-            <Text style={s.mutedSmall}>{formatDuration(lecture.durationSeconds)}</Text>
+            <View style={s.rowRightMeta}>
+              <Text style={s.mutedSmall}>{formatDuration(lecture.durationSeconds)}</Text>
+              {defaultVariant ? (
+                <Text style={s.sizeMeta}>
+                  {QUALITY_LABELS[defaultVariant.quality]} · {formatBytes(defaultVariant.sizeBytes)}
+                </Text>
+              ) : null}
+            </View>
           )}
         </View>
 
-        <Text style={s.lectureDesc}>{lecture.description}</Text>
+        <Text style={s.lectureDesc}>
+          {isPlaceholder ? 'Upcoming lecture — releasing soon' : lecture.description}
+        </Text>
 
         {!isPlaceholder && progress && progress.durationSeconds > 0 ? (
           <View style={s.progressWrap}>
@@ -491,6 +509,11 @@ export function CourseScreen({ onPlayLecture, onOpenSettings, onSessionConflict 
     );
   };
 
+  const capBytes = settings.dailyCellularCapMb * MB;
+  const capRatio = capBytes > 0 ? Math.min(1, Math.max(0, usedTodayBytes / capBytes)) : 0;
+  const capOver = capBytes > 0 && usedTodayBytes > capBytes;
+  const capBarWidth = `${Math.round(capRatio * 100)}%` as const;
+
   return (
     <SafeAreaView style={s.safe} edges={['top', 'bottom']}>
       <View style={s.topBar}>
@@ -504,6 +527,22 @@ export function CourseScreen({ onPlayLecture, onOpenSettings, onSessionConflict 
           <Text style={s.secBtnText}>Settings</Text>
         </TouchableOpacity>
       </View>
+
+      {settings.showDailyDataBar ? (
+        <View style={s.dataBar}>
+          <View style={s.rowBetween}>
+            <Text style={[s.dataBarText, capOver && s.warnTextInline]}>
+              Today&apos;s data: {formatBytes(usedTodayBytes)} / {formatBytes(capBytes)}
+            </Text>
+            <Text style={s.mutedSmall}>
+              Default: {QUALITY_LABELS[isCellular ? settings.defaultCellularQuality : settings.defaultWifiQuality]}
+            </Text>
+          </View>
+          <View style={s.track}>
+            <View style={[capOver ? s.fillWarn : s.fillBlue, { width: capBarWidth }]} />
+          </View>
+        </View>
+      ) : null}
 
       <FlatList
         data={lectures}
@@ -604,6 +643,11 @@ const s = StyleSheet.create({
   },
   headerTitle: { fontSize: 22, fontWeight: '800', color: '#F8FAFC' },
   settingsBtn: { paddingHorizontal: 14, paddingVertical: 8, borderRadius: 10, backgroundColor: '#1E293B', borderWidth: 1, borderColor: '#334155' },
+  dataBar: { paddingHorizontal: 16, paddingVertical: 8, backgroundColor: '#0B1220', borderBottomWidth: 1, borderBottomColor: '#1E293B', gap: 5 },
+  dataBarText: { fontSize: 12, fontWeight: '600', color: '#CBD5E1' },
+  warnTextInline: { color: '#FCD34D' },
+  rowRightMeta: { alignItems: 'flex-end', gap: 2 },
+  sizeMeta: { fontSize: 11, fontWeight: '700', color: '#7DD3FC' },
   list: { padding: 16, paddingBottom: 32, gap: 12 },
   headerStack: { gap: 10, marginBottom: 4 },
   banner: { padding: 12, borderRadius: 12, borderWidth: 1 },
@@ -633,6 +677,7 @@ const s = StyleSheet.create({
   track: { height: 5, borderRadius: 999, backgroundColor: '#0F172A', overflow: 'hidden' },
   fillBlue: { height: '100%', backgroundColor: '#38BDF8', borderRadius: 999 },
   fillGreen: { height: '100%', backgroundColor: '#22C55E', borderRadius: 999 },
+  fillWarn: { height: '100%', backgroundColor: '#F59E0B', borderRadius: 999 },
   dlBox: { marginTop: 10, padding: 10, borderRadius: 10, backgroundColor: '#0F172A', borderWidth: 1, borderColor: '#334155', gap: 8 },
   dlText: { fontSize: 12, fontWeight: '600', color: '#E2E8F0' },
   inlineRow: { flexDirection: 'row', gap: 8, marginTop: 2 },

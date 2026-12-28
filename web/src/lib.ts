@@ -19,14 +19,14 @@ const STORAGE_PREFIX = 'rl_web_';
 const DEVICE_ID_KEY = `${STORAGE_PREFIX}device_id`;
 const SETTINGS_KEY = `${STORAGE_PREFIX}settings`;
 const ACTIVE_LECTURE_KEY = `${STORAGE_PREFIX}active_lecture`;
+const DAILY_USAGE_KEY = `${STORAGE_PREFIX}daily_usage`;
 const PROGRESS_PREFIX = `${STORAGE_PREFIX}progress_`;
 
-const QUALITY_ORDER: readonly QualityOption[] = ['audio', '360p', '480p', '720p', '1080p'];
+export const QUALITY_ORDER: readonly QualityOption[] = ['audio', '360p', '480p', '720p', '1080p'];
 const QUALITY_RANK: Record<QualityOption, number> = { audio: 0, '360p': 1, '480p': 2, '720p': 3, '1080p': 4 };
-export const QUALITY_LABELS: Record<QualityOption, string> = {
-  audio: 'Audio-Only', '360p': '360p', '480p': '480p', '720p': '720p', '1080p': '1080p',
-};
 export const PLAYBACK_RATES: readonly number[] = [0.5, 0.75, 1, 1.25, 1.5, 2];
+
+export const formatQualityLabel = (q: QualityOption): string => (q === 'audio' ? 'Audio-Only' : q);
 
 export class ApiError extends Error {
   constructor(
@@ -50,17 +50,37 @@ export interface LectureProgress {
   updatedAt: string;
 }
 export interface WebSettings {
+  defaultWifiQuality: QualityOption;
+  defaultCellularQuality: QualityOption;
+  showDailyDataBar: boolean;
   dailyBudgetMb: number;
   demoUrlTtlSeconds: number | null;
   demoSubscriptionExpired: boolean;
 }
-const DEFAULT_WEB_SETTINGS: WebSettings = { dailyBudgetMb: 1500, demoUrlTtlSeconds: null, demoSubscriptionExpired: false };
+export interface DailyUsageState {
+  dateKey: string;
+  usedBytes: number;
+}
+
+const DEFAULT_WEB_SETTINGS: WebSettings = {
+  defaultWifiQuality: '720p',
+  defaultCellularQuality: '480p',
+  showDailyDataBar: true,
+  dailyBudgetMb: 1500,
+  demoUrlTtlSeconds: null,
+  demoSubscriptionExpired: false,
+};
 
 interface NetworkInformationLike { effectiveType?: string; type?: string; saveData?: boolean }
 
 const readStorage = (key: string): string | null => { try { return window.localStorage.getItem(key); } catch { return null; } };
 const writeStorage = (key: string, value: string): void => { try { window.localStorage.setItem(key, value); } catch { /* ignore */ } };
 const removeStorage = (key: string): void => { try { window.localStorage.removeItem(key); } catch { /* ignore */ } };
+
+const todayKey = (): string => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+};
 
 export function getOrCreateDeviceId(): string {
   const existing = readStorage(DEVICE_ID_KEY)?.trim();
@@ -101,7 +121,7 @@ async function requestApi<T>(
     });
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') throw err;
-    throw new ApiError(0, 'NETWORK_ERROR', 'Unable to reach RadiantLearn API. Check your connection.');
+    throw new ApiError(0, 'NETWORK_ERROR', 'Unable to reach RadiantLearn. Check your connection.');
   }
 
   let parsed: Record<string, unknown> | null = null;
@@ -151,16 +171,20 @@ export function formatDuration(seconds: number): string {
 export const sortVariants = (variants: readonly LectureVariant[]): LectureVariant[] =>
   [...variants].sort((a, b) => QUALITY_RANK[a.quality] - QUALITY_RANK[b.quality]);
 
-export function pickDefaultQuality(variants: readonly LectureVariant[]): QualityOption | null {
-  if (variants.length === 0) return null;
+export function isCellularConnection(): boolean {
   const conn = typeof navigator !== 'undefined' ? (navigator as Navigator & { connection?: NetworkInformationLike }).connection : undefined;
   const eff = conn?.effectiveType?.toLowerCase() ?? '';
-  const isCellular = Boolean(conn?.saveData) || conn?.type?.toLowerCase() === 'cellular' || ['slow-2g', '2g', '3g'].includes(eff);
-  const target: QualityOption = isCellular ? '480p' : '720p';
+  return Boolean(conn?.saveData) || conn?.type?.toLowerCase() === 'cellular' || ['slow-2g', '2g', '3g'].includes(eff);
+}
+
+export function pickDefaultQuality(variants: readonly LectureVariant[], preferred?: QualityOption): QualityOption | null {
+  if (variants.length === 0) return null;
+  const target: QualityOption = preferred ?? (isCellularConnection() ? '480p' : '720p');
   if (variants.some((v) => v.quality === target)) return target;
 
   const video = variants.filter((v) => v.quality !== 'audio');
   if (video.length === 0) return variants[0].quality;
+  if (target === 'audio') return sortVariants(video)[0].quality;
   const rank = QUALITY_RANK[target];
   return video.reduce((best, cur) => {
     const curDiff = Math.abs(QUALITY_RANK[cur.quality] - rank);
@@ -249,6 +273,9 @@ export function getWebSettings(): WebSettings {
   try {
     const p = JSON.parse(raw) as Partial<WebSettings>;
     return {
+      defaultWifiQuality: isQualityOption(p.defaultWifiQuality) ? p.defaultWifiQuality : DEFAULT_WEB_SETTINGS.defaultWifiQuality,
+      defaultCellularQuality: isQualityOption(p.defaultCellularQuality) ? p.defaultCellularQuality : DEFAULT_WEB_SETTINGS.defaultCellularQuality,
+      showDailyDataBar: typeof p.showDailyDataBar === 'boolean' ? p.showDailyDataBar : DEFAULT_WEB_SETTINGS.showDailyDataBar,
       dailyBudgetMb: typeof p.dailyBudgetMb === 'number' && Number.isFinite(p.dailyBudgetMb) && p.dailyBudgetMb >= 50
         ? Math.round(p.dailyBudgetMb) : DEFAULT_WEB_SETTINGS.dailyBudgetMb,
       demoUrlTtlSeconds: typeof p.demoUrlTtlSeconds === 'number' && Number.isFinite(p.demoUrlTtlSeconds)
@@ -261,6 +288,27 @@ export function getWebSettings(): WebSettings {
 export const saveWebSettings = (s: WebSettings): void => writeStorage(SETTINGS_KEY, JSON.stringify(s));
 export const getActiveLectureId = (): string | null => readStorage(ACTIVE_LECTURE_KEY);
 export const saveActiveLectureId = (id: string | null): void => id ? writeStorage(ACTIVE_LECTURE_KEY, id) : removeStorage(ACTIVE_LECTURE_KEY);
+
+export function getDailyUsage(): DailyUsageState {
+  const today = todayKey();
+  const raw = readStorage(DAILY_USAGE_KEY);
+  if (!raw) return { dateKey: today, usedBytes: 0 };
+  try {
+    const p = JSON.parse(raw) as Partial<DailyUsageState>;
+    if (p.dateKey === today && typeof p.usedBytes === 'number' && Number.isFinite(p.usedBytes) && p.usedBytes >= 0) {
+      return { dateKey: today, usedBytes: p.usedBytes };
+    }
+  } catch { /* reset */ }
+  return { dateKey: today, usedBytes: 0 };
+}
+
+export function addDailyStreamBytes(bytes: number): DailyUsageState {
+  const current = getDailyUsage();
+  if (!Number.isFinite(bytes) || bytes <= 0) return current;
+  const next: DailyUsageState = { dateKey: current.dateKey, usedBytes: Math.round(current.usedBytes + bytes) };
+  writeStorage(DAILY_USAGE_KEY, JSON.stringify(next));
+  return next;
+}
 
 export function clearUserWebData(): void {
   try {
