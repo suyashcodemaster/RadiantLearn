@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } fro
 import type { Session } from '@supabase/supabase-js';
 import type { Lecture, QualityOption } from '../../shared/contracts';
 import { VideoStage } from './VideoStage';
+import { HomePage } from './HomePage';
 import {
   ApiError, clearUserWebData, fetchLectures, findActiveCueIndex, formatDuration,
   getActiveLectureId, getAllLectureProgress, getWebSettings, isSupabaseConfigured,
@@ -415,39 +416,24 @@ export function App() {
 
   const handleRegisterSeek = useCallback((fn: ((seconds: number) => void) | null) => { seekFnRef.current = fn; }, []);
 
-  if (!isSupabaseConfigured) {
-    return (
-      <div className="centered-screen"><div className="login-card">
-        <div className="login-brand"><BrandMark /><span>RadiantLearn</span></div>
-        <h1 className="login-title">Configuration required</h1>
-        <p className="login-subtitle">{supabaseConfigError}</p>
-      </div></div>
-    );
-  }
-
   if (!authReady) {
     return <div className="centered-screen"><div className="loading-inline"><span className="spinner" aria-hidden="true" /><span>Loading RadiantLearn…</span></div></div>;
   }
 
-  if (!session) {
+  if (!isSupabaseConfigured || !session) {
     return (
-      <div className="centered-screen">
-        <main className="login-card">
-          <div className="login-brand"><BrandMark /><span>RadiantLearn</span></div>
-          <h1 className="login-title">Sign in to your classroom</h1>
-          <p className="login-subtitle">Stream recorded lectures with transcripts, adaptive defaults, and saved progress.</p>
-          {loginError && <div className="inline-alert inline-alert--danger" role="alert">{loginError}</div>}
-          <form className="login-form" onSubmit={handleLoginSubmit} noValidate>
-            <label className="field"><span className="field-label">Email</span>
-              <input type="email" className="input" autoComplete="email" placeholder="you@example.com" value={emailInput} onChange={(e) => setEmailInput(e.target.value)} disabled={loginBusy} required />
-            </label>
-            <label className="field"><span className="field-label">Password</span>
-              <input type="password" className="input" autoComplete="current-password" placeholder="Enter your password" value={passwordInput} onChange={(e) => setPasswordInput(e.target.value)} disabled={loginBusy} required />
-            </label>
-            <button type="submit" className="btn btn--primary btn--full" disabled={loginBusy}>{loginBusy ? 'Signing in…' : 'Sign in'}</button>
-          </form>
-        </main>
-      </div>
+      <HomePage
+        brandMark={<BrandMark />}
+        emailInput={emailInput}
+        passwordInput={passwordInput}
+        loginBusy={loginBusy}
+        loginError={loginError}
+        isSupabaseConfigured={isSupabaseConfigured}
+        supabaseConfigError={supabaseConfigError}
+        onEmailChange={setEmailInput}
+        onPasswordChange={setPasswordInput}
+        onSubmit={handleLoginSubmit}
+      />
     );
   }
 
