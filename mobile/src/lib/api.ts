@@ -6,6 +6,7 @@ import type {
   SignUrlResponse,
 } from '../../../shared/contracts';
 import { API_BASE_URL } from '../config';
+import { logDebug } from './debugLog';
 import { saveLastVerifiedServerTime } from './storage';
 import { getOrCreateDeviceId, supabase } from './supabase';
 
@@ -24,12 +25,6 @@ export class ApiError extends Error {
   }
 }
 
-interface RequestOptions {
-  method: 'GET' | 'POST';
-  body?: unknown;
-  claimSession?: boolean;
-}
-
 interface ErrorPayload {
   error?: string;
   message?: string;
@@ -37,45 +32,44 @@ interface ErrorPayload {
   serverTime?: string;
 }
 
-async function apiFetch<T>(path: string, options: RequestOptions): Promise<T> {
+async function apiFetch<T>(
+  path: string,
+  opts: { method: 'GET' | 'POST'; body?: unknown; claimSession?: boolean },
+): Promise<T> {
   if (!API_BASE_URL) {
+    logDebug('error', 'API', `${opts.method} ${path} aborted: missing API_BASE_URL`);
     throw new ApiError(0, 'MISSING_API_URL', undefined, 'API base URL is not configured.');
   }
 
-  const {
-    data: { session },
-    error: sessionError,
-  } = await supabase.auth.getSession();
+  const { data: { session }, error: sessionError } = await supabase.auth.getSession();
+  if (sessionError) throw new ApiError(401, 'SESSION_ERROR', undefined, sessionError.message);
+  if (!session?.access_token) throw new ApiError(401, 'NO_SESSION', undefined, 'Please sign in to continue.');
 
-  if (sessionError) {
-    throw new ApiError(401, 'SESSION_ERROR', undefined, sessionError.message);
-  }
-  if (!session?.access_token) {
-    throw new ApiError(401, 'NO_SESSION', undefined, 'Please sign in to continue.');
-  }
-
-  const deviceId = await getOrCreateDeviceId();
   const headers: Record<string, string> = {
     Authorization: `Bearer ${session.access_token}`,
-    'x-device-id': deviceId,
+    'x-device-id': await getOrCreateDeviceId(),
   };
+  if (opts.claimSession) headers['x-claim-session'] = 'true';
+  if (opts.body !== undefined) headers['Content-Type'] = 'application/json';
 
-  if (options.claimSession) {
-    headers['x-claim-session'] = 'true';
+  const startedAt = Date.now();
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE_URL}${path}`, {
+      method: opts.method,
+      headers,
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+    });
+  } catch (err) {
+    const ms = Date.now() - startedAt;
+    logDebug('error', 'API', `${opts.method} ${path} network error (${ms}ms): ${err instanceof Error ? err.message : String(err)}`);
+    throw err;
   }
-  if (options.body !== undefined) {
-    headers['Content-Type'] = 'application/json';
-  }
 
-  const response = await fetch(`${API_BASE_URL}${path}`, {
-    method: options.method,
-    headers,
-    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-  });
-
+  const ms = Date.now() - startedAt;
   const text = await response.text();
   let parsed: unknown = null;
-  if (text.length > 0) {
+  if (text) {
     try {
       parsed = JSON.parse(text);
     } catch {
@@ -85,54 +79,39 @@ async function apiFetch<T>(path: string, options: RequestOptions): Promise<T> {
 
   const payload = parsed && typeof parsed === 'object' ? (parsed as ErrorPayload) : null;
   const serverTime = typeof payload?.serverTime === 'string' ? payload.serverTime : undefined;
-  if (serverTime) {
-    await saveLastVerifiedServerTime(serverTime);
-  }
+  if (serverTime) await saveLastVerifiedServerTime(serverTime);
 
   if (!response.ok) {
     const code = typeof payload?.code === 'string' ? payload.code : undefined;
+    logDebug(
+      response.status >= 500 ? 'error' : 'warn',
+      'API',
+      `${opts.method} ${path} -> ${response.status}${code ? ` ${code}` : ''} (${ms}ms)`,
+    );
     let message =
       (typeof payload?.error === 'string' && payload.error) ||
       (typeof payload?.message === 'string' && payload.message) ||
       `Request failed (${response.status})`;
-
     if (response.status === 403 && code === 'SUBSCRIPTION_EXPIRED') {
       message = 'Your subscription has expired. Please renew to access lectures.';
     } else if (response.status === 403 && code === 'SESSION_ACTIVE_ELSEWHERE') {
       message = 'Your account is active on another device. Please sign in again to continue here.';
     }
-
     throw new ApiError(response.status, code, serverTime, message);
   }
 
+  logDebug('info', 'API', `${opts.method} ${path} -> ${response.status} (${ms}ms)`);
   if (parsed === null) {
     throw new ApiError(response.status, 'INVALID_RESPONSE', serverTime, 'Invalid server response.');
   }
-
   return parsed as T;
 }
 
-export async function fetchLectures(
-  claimSession = false,
-): Promise<{ lectures: Lecture[]; serverTime: string }> {
-  return apiFetch<{ lectures: Lecture[]; serverTime: string }>('/api/lectures', {
-    method: 'GET',
-    claimSession,
-  });
-}
+export const fetchLectures = (claimSession = false): Promise<{ lectures: Lecture[]; serverTime: string }> =>
+  apiFetch('/api/lectures', { method: 'GET', claimSession });
 
-export async function signLectureUrl(req: SignUrlRequest): Promise<SignUrlResponse> {
-  return apiFetch<SignUrlResponse>('/api/sign-url', {
-    method: 'POST',
-    body: req,
-  });
-}
+export const signLectureUrl = (req: SignUrlRequest): Promise<SignUrlResponse> =>
+  apiFetch('/api/sign-url', { method: 'POST', body: req });
 
-export async function refreshOfflineLease(
-  req?: RefreshLeaseRequest,
-): Promise<RefreshLeaseResponse> {
-  return apiFetch<RefreshLeaseResponse>('/api/refresh-lease', {
-    method: 'POST',
-    body: req ?? {},
-  });
-}
+export const refreshOfflineLease = (req?: RefreshLeaseRequest): Promise<RefreshLeaseResponse> =>
+  apiFetch('/api/refresh-lease', { method: 'POST', body: req ?? {} });

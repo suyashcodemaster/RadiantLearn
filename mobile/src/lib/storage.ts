@@ -1,11 +1,6 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as SecureStore from 'expo-secure-store';
-import type {
-  DownloadRecord,
-  Lecture,
-  OfflineLease,
-  QualityOption,
-} from '../../../shared/contracts';
+import type { DownloadRecord, Lecture, OfflineLease, QualityOption } from '../../../shared/contracts';
 import { DEFAULT_DAILY_CAP_MB } from '../config';
 import { clearAuthStorage, generateRandomHex } from './supabase';
 
@@ -32,20 +27,19 @@ export interface DataUsageState {
   byLectureBytes: Record<string, number>;
 }
 
-const SETTINGS_KEY = 'rl_settings';
-const PROGRESS_KEY = 'rl_progress';
-const DOWNLOADS_KEY = 'rl_downloads';
-const DATA_USAGE_KEY = 'rl_data_usage';
-const LECTURES_CACHE_KEY = 'rl_lectures_cache';
-
-const OFFLINE_LEASE_KEY = 'rl_offline_lease';
-const LAST_VERIFIED_SERVER_TIME_KEY = 'rl_last_verified_server_time';
-const USER_ENCRYPTION_KEY = 'rl_user_encryption_key';
-
-const SECURE_STORE_OPTIONS: SecureStore.SecureStoreOptions = {
+const KEYS = {
+  settings: 'rl_settings',
+  progress: 'rl_progress',
+  downloads: 'rl_downloads',
+  dataUsage: 'rl_data_usage',
+  lecturesCache: 'rl_lectures_cache',
+} as const;
+const LEASE_KEY = 'rl_offline_lease';
+const SERVER_TIME_KEY = 'rl_last_verified_server_time';
+const ENC_KEY = 'rl_user_encryption_key';
+const STORE_OPTS: SecureStore.SecureStoreOptions = {
   keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY,
 };
-
 const DEFAULT_SETTINGS: UserSettings = {
   wifiOnlyDownloads: true,
   dailyCellularCapMb: DEFAULT_DAILY_CAP_MB,
@@ -54,32 +48,26 @@ const DEFAULT_SETTINGS: UserSettings = {
   demoSubscriptionExpired: false,
 };
 
-type SettingsListener = (settings: UserSettings) => void;
-type ProgressListener = (allProgress: Record<string, LectureProgress>) => void;
+const settingsListeners = new Set<(s: UserSettings) => void>();
+const progressListeners = new Set<(p: Record<string, LectureProgress>) => void>();
 
-const settingsListeners = new Set<SettingsListener>();
-const progressListeners = new Set<ProgressListener>();
-
-export function subscribeSettings(listener: SettingsListener): () => void {
+export function subscribeSettings(listener: (s: UserSettings) => void): () => void {
   settingsListeners.add(listener);
   return () => {
     settingsListeners.delete(listener);
   };
 }
 
-export function subscribeProgress(listener: ProgressListener): () => void {
+export function subscribeProgress(listener: (p: Record<string, LectureProgress>) => void): () => void {
   progressListeners.add(listener);
   return () => {
     progressListeners.delete(listener);
   };
 }
 
-export function getTodayDateKey(): string {
-  const now = new Date();
-  const year = now.getFullYear();
-  const month = String(now.getMonth() + 1).padStart(2, '0');
-  const day = String(now.getDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
+function getTodayDateKey(): string {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
 async function readJson<T>(key: string, fallback: T): Promise<T> {
@@ -88,198 +76,138 @@ async function readJson<T>(key: string, fallback: T): Promise<T> {
   try {
     return JSON.parse(raw) as T;
   } catch (err) {
-    console.warn(`Corrupted JSON in AsyncStorage for key "${key}":`, err);
+    console.warn(`Corrupted JSON in AsyncStorage "${key}":`, err);
     return fallback;
   }
 }
 
 export async function getSettings(): Promise<UserSettings> {
-  const stored = await readJson<Partial<UserSettings>>(SETTINGS_KEY, {});
+  const s = await readJson<Partial<UserSettings>>(KEYS.settings, {});
   return {
-    wifiOnlyDownloads:
-      typeof stored.wifiOnlyDownloads === 'boolean'
-        ? stored.wifiOnlyDownloads
-        : DEFAULT_SETTINGS.wifiOnlyDownloads,
+    wifiOnlyDownloads: typeof s.wifiOnlyDownloads === 'boolean' ? s.wifiOnlyDownloads : true,
     dailyCellularCapMb:
-      typeof stored.dailyCellularCapMb === 'number' &&
-      Number.isFinite(stored.dailyCellularCapMb) &&
-      stored.dailyCellularCapMb > 0
-        ? stored.dailyCellularCapMb
-        : DEFAULT_SETTINGS.dailyCellularCapMb,
+      typeof s.dailyCellularCapMb === 'number' && Number.isFinite(s.dailyCellularCapMb) && s.dailyCellularCapMb > 0
+        ? s.dailyCellularCapMb
+        : DEFAULT_DAILY_CAP_MB,
     demoUrlTtlSeconds:
-      typeof stored.demoUrlTtlSeconds === 'number' && Number.isFinite(stored.demoUrlTtlSeconds)
-        ? stored.demoUrlTtlSeconds
-        : null,
+      typeof s.demoUrlTtlSeconds === 'number' && Number.isFinite(s.demoUrlTtlSeconds) ? s.demoUrlTtlSeconds : null,
     demoLeaseMinutes:
-      typeof stored.demoLeaseMinutes === 'number' && Number.isFinite(stored.demoLeaseMinutes)
-        ? stored.demoLeaseMinutes
-        : null,
-    demoSubscriptionExpired: stored.demoSubscriptionExpired === true,
+      typeof s.demoLeaseMinutes === 'number' && Number.isFinite(s.demoLeaseMinutes) ? s.demoLeaseMinutes : null,
+    demoSubscriptionExpired: s.demoSubscriptionExpired === true,
   };
 }
 
 export async function saveSettings(partial: Partial<UserSettings>): Promise<UserSettings> {
-  const current = await getSettings();
-  const next: UserSettings = { ...current, ...partial };
-  await AsyncStorage.setItem(SETTINGS_KEY, JSON.stringify(next));
-  for (const listener of settingsListeners) {
-    listener(next);
-  }
+  const next: UserSettings = { ...(await getSettings()), ...partial };
+  await AsyncStorage.setItem(KEYS.settings, JSON.stringify(next));
+  for (const listener of settingsListeners) listener(next);
   return next;
 }
 
 export async function getAllProgress(): Promise<Record<string, LectureProgress>> {
-  const stored = await readJson<Record<string, LectureProgress> | null>(PROGRESS_KEY, null);
+  const stored = await readJson<Record<string, LectureProgress> | null>(KEYS.progress, null);
   return stored && typeof stored === 'object' ? stored : {};
 }
 
 export async function getProgress(lectureId: string): Promise<LectureProgress | null> {
-  const all = await getAllProgress();
-  return all[lectureId] ?? null;
+  return (await getAllProgress())[lectureId] ?? null;
 }
 
 export async function saveProgress(lectureId: string, progress: LectureProgress): Promise<void> {
-  const all = await getAllProgress();
-  const next = { ...all, [lectureId]: progress };
-  await AsyncStorage.setItem(PROGRESS_KEY, JSON.stringify(next));
-  for (const listener of progressListeners) {
-    listener(next);
-  }
+  const next = { ...(await getAllProgress()), [lectureId]: progress };
+  await AsyncStorage.setItem(KEYS.progress, JSON.stringify(next));
+  for (const listener of progressListeners) listener(next);
 }
 
 export async function getDownloads(): Promise<Record<string, DownloadRecord>> {
-  const stored = await readJson<Record<string, DownloadRecord> | null>(DOWNLOADS_KEY, null);
+  const stored = await readJson<Record<string, DownloadRecord> | null>(KEYS.downloads, null);
   return stored && typeof stored === 'object' ? stored : {};
 }
 
 export async function saveDownload(record: DownloadRecord): Promise<void> {
   const all = await getDownloads();
   all[record.lectureId] = record;
-  await AsyncStorage.setItem(DOWNLOADS_KEY, JSON.stringify(all));
+  await AsyncStorage.setItem(KEYS.downloads, JSON.stringify(all));
 }
 
 export async function removeDownload(lectureId: string): Promise<void> {
   const all = await getDownloads();
-  if (lectureId in all) {
-    delete all[lectureId];
-    await AsyncStorage.setItem(DOWNLOADS_KEY, JSON.stringify(all));
-  }
+  if (!(lectureId in all)) return;
+  delete all[lectureId];
+  await AsyncStorage.setItem(KEYS.downloads, JSON.stringify(all));
 }
 
 export async function getDataUsage(): Promise<DataUsageState> {
   const today = getTodayDateKey();
-  const stored = await readJson<Partial<DataUsageState> | null>(DATA_USAGE_KEY, null);
+  const stored = await readJson<Partial<DataUsageState> | null>(KEYS.dataUsage, null);
   const byLectureBytes =
-    stored?.byLectureBytes && typeof stored.byLectureBytes === 'object'
-      ? stored.byLectureBytes
-      : {};
-
-  if (!stored || stored.dateKey !== today) {
-    return {
-      dateKey: today,
-      dailyCellularBytes: 0,
-      byLectureBytes,
-    };
-  }
-
-  return {
-    dateKey: stored.dateKey,
-    dailyCellularBytes:
-      typeof stored.dailyCellularBytes === 'number' && Number.isFinite(stored.dailyCellularBytes)
-        ? stored.dailyCellularBytes
-        : 0,
-    byLectureBytes,
-  };
+    stored?.byLectureBytes && typeof stored.byLectureBytes === 'object' ? stored.byLectureBytes : {};
+  const dailyCellularBytes =
+    stored?.dateKey === today && typeof stored.dailyCellularBytes === 'number' && Number.isFinite(stored.dailyCellularBytes)
+      ? stored.dailyCellularBytes
+      : 0;
+  return { dateKey: today, dailyCellularBytes, byLectureBytes };
 }
 
 export async function saveDataUsage(state: DataUsageState): Promise<void> {
-  await AsyncStorage.setItem(DATA_USAGE_KEY, JSON.stringify(state));
+  await AsyncStorage.setItem(KEYS.dataUsage, JSON.stringify(state));
 }
 
 export async function getCachedLectures(): Promise<Lecture[]> {
-  const stored = await readJson<Lecture[] | null>(LECTURES_CACHE_KEY, null);
+  const stored = await readJson<Lecture[] | null>(KEYS.lecturesCache, null);
   return Array.isArray(stored) ? stored : [];
 }
 
 export async function saveCachedLectures(lectures: Lecture[]): Promise<void> {
-  await AsyncStorage.setItem(LECTURES_CACHE_KEY, JSON.stringify(lectures));
+  await AsyncStorage.setItem(KEYS.lecturesCache, JSON.stringify(lectures));
 }
 
 export async function getOfflineLease(): Promise<OfflineLease | null> {
-  const raw = await SecureStore.getItemAsync(OFFLINE_LEASE_KEY, SECURE_STORE_OPTIONS);
+  const raw = await SecureStore.getItemAsync(LEASE_KEY, STORE_OPTS);
   if (!raw) return null;
   try {
-    const parsed = JSON.parse(raw) as Partial<OfflineLease>;
-    if (
-      typeof parsed.userId !== 'string' ||
-      typeof parsed.deviceId !== 'string' ||
-      typeof parsed.issuedAt !== 'string' ||
-      typeof parsed.expiresAt !== 'string' ||
-      typeof parsed.signature !== 'string'
-    ) {
-      return null;
-    }
-    return parsed as OfflineLease;
+    const p = JSON.parse(raw) as Partial<OfflineLease>;
+    const ok = [p.userId, p.deviceId, p.issuedAt, p.expiresAt, p.signature].every((v) => typeof v === 'string');
+    return ok ? (p as OfflineLease) : null;
   } catch (err) {
-    console.warn('Corrupted offline lease in SecureStore:', err);
+    console.warn('Corrupted offline lease:', err);
     return null;
   }
 }
 
 export async function saveOfflineLease(lease: OfflineLease | null): Promise<void> {
-  if (!lease) {
-    await SecureStore.deleteItemAsync(OFFLINE_LEASE_KEY, SECURE_STORE_OPTIONS);
-    return;
-  }
-  await SecureStore.setItemAsync(OFFLINE_LEASE_KEY, JSON.stringify(lease), SECURE_STORE_OPTIONS);
+  if (!lease) await SecureStore.deleteItemAsync(LEASE_KEY, STORE_OPTS);
+  else await SecureStore.setItemAsync(LEASE_KEY, JSON.stringify(lease), STORE_OPTS);
 }
 
 export async function getLastVerifiedServerTime(): Promise<string | null> {
-  return SecureStore.getItemAsync(LAST_VERIFIED_SERVER_TIME_KEY, SECURE_STORE_OPTIONS);
+  return SecureStore.getItemAsync(SERVER_TIME_KEY, STORE_OPTS);
 }
 
 export async function saveLastVerifiedServerTime(iso: string): Promise<void> {
-  if (typeof iso !== 'string' || Number.isNaN(Date.parse(iso))) {
-    return;
+  if (typeof iso === 'string' && !Number.isNaN(Date.parse(iso))) {
+    await SecureStore.setItemAsync(SERVER_TIME_KEY, iso, STORE_OPTS);
   }
-  await SecureStore.setItemAsync(LAST_VERIFIED_SERVER_TIME_KEY, iso, SECURE_STORE_OPTIONS);
 }
 
 export async function ensureUserEncryptionKey(): Promise<string> {
-  const existing = await SecureStore.getItemAsync(USER_ENCRYPTION_KEY, SECURE_STORE_OPTIONS);
-  if (existing && existing.length === 64) {
-    return existing;
-  }
+  const existing = await SecureStore.getItemAsync(ENC_KEY, STORE_OPTS);
+  if (existing && existing.length === 64) return existing;
   const key = generateRandomHex(32);
-  await SecureStore.setItemAsync(USER_ENCRYPTION_KEY, key, SECURE_STORE_OPTIONS);
+  await SecureStore.setItemAsync(ENC_KEY, key, STORE_OPTS);
   return key;
 }
 
 export async function clearAllLocalData(): Promise<void> {
-  const tasks: Promise<unknown>[] = [
-    SecureStore.deleteItemAsync(OFFLINE_LEASE_KEY, SECURE_STORE_OPTIONS),
-    SecureStore.deleteItemAsync(USER_ENCRYPTION_KEY, SECURE_STORE_OPTIONS),
-    SecureStore.deleteItemAsync(LAST_VERIFIED_SERVER_TIME_KEY, SECURE_STORE_OPTIONS),
+  const results = await Promise.allSettled([
+    SecureStore.deleteItemAsync(LEASE_KEY, STORE_OPTS),
+    SecureStore.deleteItemAsync(ENC_KEY, STORE_OPTS),
+    SecureStore.deleteItemAsync(SERVER_TIME_KEY, STORE_OPTS),
     clearAuthStorage(),
-    AsyncStorage.removeMany([
-      SETTINGS_KEY,
-      PROGRESS_KEY,
-      DOWNLOADS_KEY,
-      DATA_USAGE_KEY,
-      LECTURES_CACHE_KEY,
-    ]),
-  ];
-
-  const results = await Promise.allSettled(tasks);
-  for (const listener of settingsListeners) {
-    listener({ ...DEFAULT_SETTINGS });
-  }
-  for (const listener of progressListeners) {
-    listener({});
-  }
-
-  const firstRejection = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
-  if (firstRejection) {
-    throw firstRejection.reason;
-  }
+    AsyncStorage.removeMany(Object.values(KEYS)),
+  ]);
+  for (const listener of settingsListeners) listener({ ...DEFAULT_SETTINGS });
+  for (const listener of progressListeners) listener({});
+  const rejected = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+  if (rejected) throw rejected.reason;
 }
