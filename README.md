@@ -2,6 +2,8 @@
 
 Mobile course lecture player for Android and iOS built with Expo (`expo-video`), Supabase, Cloudflare R2, and Vercel Serverless Functions. Streams and downloads gated CS50x lectures with resumable offline playback, quality controls tailored for 1.5 GB/day mobile plans, and app-level content protection.
 
+**Live Backend API:** `https://radiantlearn.vercel.app` *(auth-gated — returns `401` without a Supabase JWT)*
+
 ## Why the 1.5 GB/day Quality Policy Works This Way
 
 Most students on capped cellular plans burn through a day's data fast if an app silently defaults to 1080p. RadiantLearn defaults to **480p on cellular** and **720p on Wi-Fi**, keeps **1080p** and **Audio-Only** one tap away, and shows exact **MB/GB** sizes before streaming or downloading (no percentages—just the actual data cost). If a pick exceeds your daily cellular budget, you get a warning banner, not a block. The student always has the final say.
