@@ -1,17 +1,9 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { useMemo, useRef, useState, type ReactNode } from 'react';
 import type { QualityOption } from '../../shared/contracts';
+import { PublicFooter, PublicNav, useScrollReveal } from './SiteChrome';
 import { QUALITY_ORDER, formatBytes, formatDuration, formatQualityLabel } from './lib';
-import './home.css';
 
-export interface PublicNavProps {
-  brandMark: ReactNode;
-  activeRoute: '/' | '/educators';
-  isSignedIn: boolean;
-  onNavigate: (path: string) => void;
-  scrollProgress: number;
-}
-
-interface LectureItem {
+interface PlaylistItem {
   id: string;
   code: string;
   title: string;
@@ -39,7 +31,40 @@ const QUALITY_NOTES: Record<QualityOption, string> = {
   '1080p': 'Full HD for large screens and Wi-Fi',
 };
 
-const PLAYLIST: readonly LectureItem[] = [
+const STUDENT_FEATURES = [
+  {
+    title: 'Audio-Only & Exact MB/GB Preview',
+    body: 'See the exact file size for every quality before pressing play, and switch to Audio-Only whenever you want the lecture without video.',
+    icon: <path d="M9 18V5l12-2v13M9 18a3 3 0 1 1-6 0 3 3 0 0 1 6 0Zm12-2a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z" />,
+  },
+  {
+    title: 'Customizable Defaults & Data Bar',
+    body: 'Set separate Wi-Fi and cellular defaults, configure a customizable daily data budget, and toggle the top streaming data bar anytime.',
+    icon: <path d="M4 20h16M4 14h6v6H4v-6Zm10-8h6v14h-6V6Z" />,
+  },
+  {
+    title: 'Synced Searchable Transcripts (CC)',
+    body: 'Follow optional live captions, search across every cue, and click any timestamp to jump directly to that explanation.',
+    icon: <path d="M4 6h16M4 12h10M4 18h14" />,
+  },
+  {
+    title: 'Timestamped Bookmarks & Notes',
+    body: 'Press B to pin a personal note to the exact second, revisit notes in chronological order, or export everything to Markdown (.md).',
+    icon: <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z" />,
+  },
+  {
+    title: 'A–B Loop & Sleep Timer',
+    body: 'Loop tricky segments between A and B until they click, or set a 15–60 minute sleep timer that pauses playback automatically.',
+    icon: <path d="M17 1l4 4-4 4M3 11V9a4 4 0 0 1 4-4h14M7 23l-4-4 4-4m14-2v2a4 4 0 0 1-4 4H3" />,
+  },
+  {
+    title: 'Resume, Streak & Mobile Offline',
+    body: 'Continue Watching card, quiet daily study streak, 0.5x–2x speed, smart 5s rewind after breaks, keyboard shortcuts, and offline downloads with Storage Saver on mobile.',
+    icon: <path d="M12 8v4l3 2m6-2a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z" />,
+  },
+] as const;
+
+const PLAYLIST: readonly PlaylistItem[] = [
   { id: 'intro', code: 'Intro', title: 'This is CS50x', topic: 'Course overview and expectations', durationSeconds: 120, available: true, hasCaptions: true, has1080p: true },
   { id: 'l0', code: 'L0', title: 'Scratch', topic: 'Binary, ASCII, algorithms, and visual programming', durationSeconds: L0_DURATION, available: true, hasCaptions: true, has1080p: true },
   { id: 'l1', code: 'L1', title: 'C', topic: 'Compilers, types, conditionals, loops, and functions', durationSeconds: 9240, available: true, hasCaptions: true, has1080p: true },
@@ -55,87 +80,8 @@ const PLAYLIST: readonly LectureItem[] = [
   { id: 'ai', code: 'AI', title: 'Artificial Intelligence', topic: 'Upcoming lecture — releasing soon', durationSeconds: 3361, available: false },
 ];
 
-const estimateBytes = (item: LectureItem, q: QualityOption): number =>
+const estimateBytes = (item: PlaylistItem, q: QualityOption): number =>
   item.id === 'l0' ? L0_BYTES[q] : Math.round((L0_BYTES[q] / L0_DURATION) * item.durationSeconds);
-
-export function useScrollReveal(rootRef: RefObject<HTMLDivElement | null>): number {
-  const [progress, setProgress] = useState(0);
-
-  useEffect(() => {
-    const onScroll = () => {
-      const max = document.documentElement.scrollHeight - window.innerHeight;
-      setProgress(max > 0 ? Math.min(1, Math.max(0, window.scrollY / max)) : 0);
-    };
-    onScroll();
-    window.addEventListener('scroll', onScroll, { passive: true });
-    window.addEventListener('resize', onScroll, { passive: true });
-    return () => { window.removeEventListener('scroll', onScroll); window.removeEventListener('resize', onScroll); };
-  }, []);
-
-  useEffect(() => {
-    const root = rootRef.current;
-    if (!root) return;
-    const nodes = Array.from(root.querySelectorAll<HTMLElement>('.hm-reveal'));
-    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches || typeof IntersectionObserver === 'undefined') {
-      nodes.forEach((n) => n.classList.add('is-visible'));
-      return;
-    }
-    const obs = new IntersectionObserver((entries) => {
-      entries.forEach((entry) => {
-        if (!entry.isIntersecting) return;
-        entry.target.classList.add('is-visible');
-        obs.unobserve(entry.target);
-      });
-    }, { threshold: 0.08, rootMargin: '0px 0px -30px 0px' });
-    nodes.forEach((n) => obs.observe(n));
-    return () => obs.disconnect();
-  }, [rootRef]);
-
-  return progress;
-}
-
-export function PublicNav({ brandMark, activeRoute, isSignedIn, onNavigate, scrollProgress }: PublicNavProps) {
-  const go = (e: React.MouseEvent<HTMLAnchorElement>, path: string) => {
-    e.preventDefault();
-    onNavigate(path);
-  };
-  return (
-    <header className="hm-nav">
-      <div className="hm-progress" style={{ transform: `scaleX(${scrollProgress})` }} aria-hidden="true" />
-      <div className="hm-nav-inner">
-        <a href="/" className="hm-brand" onClick={(e) => go(e, '/')}>{brandMark}<span>RadiantLearn</span></a>
-        <nav className="hm-links" aria-label="Primary">
-          <a href={activeRoute === '/' ? '#curriculum' : '/#curriculum'} onClick={(e) => go(e, '/#curriculum')}>Curriculum</a>
-          <a href="/educators" className={activeRoute === '/educators' ? 'is-active' : ''} onClick={(e) => go(e, '/educators')}>For Educators</a>
-        </nav>
-        <a
-          href={isSignedIn ? '/classroom' : '/login'}
-          className="btn btn--primary btn--sm hm-link-btn"
-          onClick={(e) => go(e, isSignedIn ? '/classroom' : '/login')}
-        >
-          {isSignedIn ? 'Classroom' : 'Sign In'}
-        </a>
-      </div>
-    </header>
-  );
-}
-
-export function PublicFooter({ onNavigate }: { onNavigate: (path: string) => void }) {
-  const go = (e: React.MouseEvent<HTMLAnchorElement>, path: string) => { e.preventDefault(); onNavigate(path); };
-  return (
-    <footer className="hm-footer">
-      <div className="hm-container hm-footer-inner">
-        <span>RadiantLearn • MIT License</span>
-        <div className="hm-footer-links">
-          <a href="/educators" onClick={(e) => go(e, '/educators')}>For Educators</a>
-          <a href="/login" onClick={(e) => go(e, '/login')}>Sign In</a>
-          <a href="https://github.com/suyashcodemaster/RadiantLearn" target="_blank" rel="noopener noreferrer">GitHub</a>
-          <span>CS50x © Harvard (CC BY-NC-SA 4.0)</span>
-        </div>
-      </div>
-    </footer>
-  );
-}
 
 export function HomePage({
   brandMark,
@@ -162,36 +108,41 @@ export function HomePage({
       <PublicNav brandMark={brandMark} activeRoute="/" isSignedIn={isSignedIn} onNavigate={onNavigate} scrollProgress={scrollProgress} />
 
       <main>
-        {/* Student Hero */}
+        {/* Generic multi-course hero */}
         <section className="hm-hero">
           <div className="hm-hero-bg" aria-hidden="true" />
           <div className="hm-container hm-hero-center">
-            <span className="hm-badge"><span className="hm-dot" />CS50x • Android &amp; Web Classroom</span>
-            <h1 className="hm-h1">Learn CS50x smoothly on any connection.</h1>
+            <span className="hm-badge"><span className="hm-dot" />Multi-Course Classroom • Android &amp; Web</span>
+            <h1 className="hm-h1">Courses built for real connections and real study habits.</h1>
             <p className="hm-lead">
-              Watch Harvard’s Introduction to Computer Science with synced captions, adjustable playback speed, Audio-Only listening, and exact MB/GB size visibility before every lecture.
+              A focused learning player with exact MB/GB size visibility, Audio-Only listening, synced transcripts, timestamped notes, and a customizable daily data budget.
             </p>
             <div className="hm-hero-actions">
               <a href={entryPath} className="btn btn--primary hm-link-btn" onClick={(e) => { e.preventDefault(); onNavigate(entryPath); }}>
                 {isSignedIn ? 'Open Classroom' : 'Start Learning'}
               </a>
               <a href="#curriculum" className="btn btn--surface hm-link-btn" onClick={(e) => { e.preventDefault(); onNavigate('/#curriculum'); }}>
-                Course Playlist
+                Browse Featured Course
               </a>
             </div>
           </div>
         </section>
 
-        {/* Real Lecture 0 Thumbnail Showcase */}
-        <section className="hm-container hm-section-tight" aria-label="Lecture 0 preview">
+        {/* Example Lecture Player Preview */}
+        <section className="hm-container hm-section-tight" aria-label="Example lecture player preview">
+          <div className="hm-preview-intro hm-reveal">
+            <span className="hm-eyebrow">Interactive Preview</span>
+            <p>Example lecture preview — see how quality &amp; data controls work</p>
+          </div>
+
           <div className="hm-showcase hm-reveal">
             <a
               href={entryPath}
               className="hm-thumb-card"
               onClick={(e) => { e.preventDefault(); onNavigate(entryPath); }}
-              aria-label="Open CS50x Lecture 0 — Scratch in classroom"
+              aria-label="Open example lecture preview in classroom"
             >
-              <img src="/lecture0-thumb.jpg" alt="CS50x Lecture 0 — Scratch" className="hm-thumb-img" />
+              <img src="/lecture0-thumb.jpg" alt="Example lecture player preview — CS50x Lecture 0" className="hm-thumb-img" />
               <span className="hm-play-btn" aria-hidden="true">
                 <svg viewBox="0 0 24 24" width="26" height="26" fill="currentColor"><path d="M8 5.5v13l10-6.5L8 5.5z" /></svg>
               </span>
@@ -201,7 +152,7 @@ export function HomePage({
             <div className="hm-showcase-bar">
               <div className="hm-showcase-meta">
                 <div>
-                  <h2 className="hm-showcase-title">Lecture 0 — Scratch</h2>
+                  <h2 className="hm-showcase-title">Example: Lecture 0 — Scratch</h2>
                   <p className="hm-showcase-sub">{QUALITY_NOTES[heroQuality]}</p>
                 </div>
                 <span className="hm-showcase-size tabular-nums">
@@ -209,7 +160,7 @@ export function HomePage({
                 </span>
               </div>
 
-              <div className="hm-q-pills" role="group" aria-label="Select Lecture 0 quality">
+              <div className="hm-q-pills" role="group" aria-label="Select example quality">
                 {QUALITY_ORDER.map((q) => (
                   <button
                     key={q}
@@ -227,33 +178,52 @@ export function HomePage({
 
           <div className="hm-customize hm-reveal">
             <div className="hm-customize-head">
-              <h3>Customize in Settings</h3>
-              <span>Tailor playback and data usage for your phone or laptop.</span>
+              <h3>Customize defaults in Settings</h3>
+              <span>Tune playback and data visibility for your phone or laptop.</span>
             </div>
             <div className="hm-customize-grid">
               <div>
                 <strong>Smart network defaults</strong>
-                <p>Wi-Fi defaults to 720p and cellular defaults to 480p. Pick any quality from Audio-Only to 1080p as your default.</p>
+                <p>Choose separate default qualities for Wi-Fi and cellular—from Audio-Only through 1080p.</p>
               </div>
               <div>
-                <strong>Daily streaming data bar</strong>
-                <p>Set a daily streaming data budget in MB and toggle the top daily streaming data bar on or off whenever you like.</p>
+                <strong>Daily data bar</strong>
+                <p>Set a customizable daily data budget and toggle the top streaming data bar on or off anytime.</p>
               </div>
               <div>
-                <strong>Flexible lecture controls</strong>
-                <p>Switch playback speed from 0.5x to 2x, jump straight to any moment using clickable captions, or listen Audio-Only.</p>
+                <strong>Active study tools</strong>
+                <p>Adjust speed from 0.5x to 2x, pin notes to timestamps, loop sections, and jump via clickable captions.</p>
               </div>
             </div>
           </div>
         </section>
 
-        {/* Vertical CS50x Course Playlist */}
+        {/* Student Features Grid */}
+        <section id="features" className="hm-container hm-section">
+          <div className="hm-heading hm-reveal">
+            <span className="hm-eyebrow">Built for Learners</span>
+            <h2>Everything you need to finish a course comfortably</h2>
+          </div>
+          <div className="hm-bento">
+            {STUDENT_FEATURES.map((f, idx) => (
+              <article key={f.title} className="hm-feature hm-reveal" style={{ transitionDelay: `${idx * 45}ms` }}>
+                <div className="hm-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">{f.icon}</svg>
+                </div>
+                <h3>{f.title}</h3>
+                <p>{f.body}</p>
+              </article>
+            ))}
+          </div>
+        </section>
+
+        {/* Featured Live Course: CS50x */}
         <section id="curriculum" className="hm-container hm-section">
           <div className="hm-curr-head hm-reveal">
             <div className="hm-heading">
-              <span className="hm-eyebrow">CS50x Syllabus</span>
-              <h2>Course Playlist</h2>
-              <p className="hm-sub">13 lectures covering programming fundamentals, algorithms, memory, web apps, and AI. Lecture 0 sizes are exact; other lectures are estimated from duration.</p>
+              <span className="hm-eyebrow">Featured Live Course</span>
+              <h2>CS50x: Introduction to Computer Science</h2>
+              <p className="hm-sub">13 lectures covering programming fundamentals, algorithms, memory, web apps, and AI. Preview lecture sizes are exact; remaining lectures are estimated from duration.</p>
             </div>
             <div className="hm-seg" role="tablist" aria-label="Filter course playlist">
               <button type="button" role="tab" aria-selected={filter === 'all'} className={filter === 'all' ? 'is-active' : ''} onClick={() => setFilter('all')}>All (13)</button>

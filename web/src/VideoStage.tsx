@@ -24,6 +24,8 @@ interface VideoStageProps {
   onToggleCaptions: () => void;
   onTimeUpdate: (time: number, duration: number, playbackRate: number) => void;
   onStreamBytes?: (deltaBytes: number) => void;
+  onPlaybackStarted?: () => void;
+  onQuickBookmark?: (seconds: number) => void;
   onRetryUrl: () => Promise<boolean>;
   onRegisterSeek: (seekFn: ((seconds: number) => void) | null) => void;
 }
@@ -33,6 +35,7 @@ interface WatermarkState { top: number; left: number; clock: string }
 
 const REWIND_THRESHOLD_MS = 5 * 60 * 1000;
 const FLUSH_BYTES_THRESHOLD = 128 * 1024;
+const SLEEP_OPTIONS: readonly number[] = [0, 15, 30, 45, 60];
 const preventContext = (e: MouseEvent<HTMLElement>) => e.preventDefault();
 const randomWatermark = (): WatermarkState => {
   const now = new Date();
@@ -49,7 +52,8 @@ export function VideoStage({
   lecture, variant, quality, mediaUrl, isLoadingUrl, urlError, blockedMessage,
   initialPosition, initialPlaybackRate, captionsEnabled, hasCaptions, activeCue,
   userEmail, dailyBudgetMb, expiresAt, demoTtlActive,
-  onSelectQuality, onToggleAudioOnly, onToggleCaptions, onTimeUpdate, onStreamBytes, onRetryUrl, onRegisterSeek,
+  onSelectQuality, onToggleAudioOnly, onToggleCaptions, onTimeUpdate, onStreamBytes,
+  onPlaybackStarted, onQuickBookmark, onRetryUrl, onRegisterSeek,
 }: VideoStageProps) {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -62,7 +66,7 @@ export function VideoStage({
   const wasPlayingRef = useRef(false);
   const retriedUrlRef = useRef<string | null>(null);
   const hiddenAtRef = useRef<number | null>(null);
-  const rewindTimerRef = useRef<number | null>(null);
+  const noticeTimerRef = useRef<number | null>(null);
   const prevMediaUrlRef = useRef<string | null>(mediaUrl);
   const lastStreamedTimeRef = useRef<number | null>(null);
   const streamBytesAccRef = useRef<number>(0);
@@ -71,16 +75,27 @@ export function VideoStage({
   const [isPlaying, setIsPlaying] = useState(false);
   const [isRecovering, setIsRecovering] = useState(false);
   const [mediaErrorText, setMediaErrorText] = useState<string | null>(null);
-  const [rewindNotice, setRewindNotice] = useState(false);
+  const [stageNotice, setStageNotice] = useState<string | null>(null);
   const [watermark, setWatermark] = useState<WatermarkState>(randomWatermark);
   const [ttlRemaining, setTtlRemaining] = useState<number | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [loopA, setLoopA] = useState<number | null>(null);
+  const [loopB, setLoopB] = useState<number | null>(null);
+  const [sleepMinutes, setSleepMinutes] = useState<number>(0);
+  const [sleepEndsAt, setSleepEndsAt] = useState<number | null>(null);
+  const [sleepRemainingSec, setSleepRemainingSec] = useState<number | null>(null);
 
   const isAudioOnly = quality === 'audio';
   const sortedVariants = useMemo(() => sortVariants(lecture.variants), [lecture.variants]);
   const hasAudioVariant = useMemo(() => lecture.variants.some((v) => v.quality === 'audio'), [lecture.variants]);
   const budgetBytes = dailyBudgetMb * 1024 * 1024;
   const getActiveMedia = useCallback((): HTMLMediaElement | null => (isAudioOnly ? audioRef.current : videoRef.current), [isAudioOnly]);
+
+  const showNotice = useCallback((text: string) => {
+    setStageNotice(text);
+    if (noticeTimerRef.current !== null) window.clearTimeout(noticeTimerRef.current);
+    noticeTimerRef.current = window.setTimeout(() => { setStageNotice(null); noticeTimerRef.current = null; }, 4000);
+  }, []);
 
   const flushStreamBytes = useCallback(() => {
     if (streamBytesAccRef.current > 0 && onStreamBytes) {
@@ -106,7 +121,9 @@ export function VideoStage({
     setIsPlaying(false);
     setIsRecovering(false);
     setMediaErrorText(null);
-    setRewindNotice(false);
+    setStageNotice(null);
+    setLoopA(null);
+    setLoopB(null);
   }, [lecture.id, lecture.durationSeconds, initialPosition, initialPlaybackRate, flushStreamBytes]);
 
   useEffect(() => {
@@ -135,12 +152,32 @@ export function VideoStage({
     return () => window.clearInterval(id);
   }, [demoTtlActive, expiresAt]);
 
+  // Sleep timer countdown & automatic pause
+  useEffect(() => {
+    if (sleepEndsAt === null) { setSleepRemainingSec(null); return; }
+    const tick = () => {
+      const sec = Math.max(0, Math.ceil((sleepEndsAt - Date.now()) / 1000));
+      if (sec <= 0) {
+        getActiveMedia()?.pause();
+        setSleepMinutes(0);
+        setSleepEndsAt(null);
+        setSleepRemainingSec(null);
+        showNotice('Sleep timer paused playback');
+        return;
+      }
+      setSleepRemainingSec(sec);
+    };
+    tick();
+    const id = window.setInterval(tick, 1000);
+    return () => window.clearInterval(id);
+  }, [getActiveMedia, showNotice, sleepEndsAt]);
+
   useEffect(() => {
     const onFs = () => setIsFullscreen(Boolean(document.fullscreenElement));
     document.addEventListener('fullscreenchange', onFs);
     return () => {
       document.removeEventListener('fullscreenchange', onFs);
-      if (rewindTimerRef.current !== null) window.clearTimeout(rewindTimerRef.current);
+      if (noticeTimerRef.current !== null) window.clearTimeout(noticeTimerRef.current);
     };
   }, []);
 
@@ -174,13 +211,11 @@ export function VideoStage({
       const media = getActiveMedia();
       if (away <= REWIND_THRESHOLD_MS || !media || media.currentTime <= 0) return;
       seekTo(media.currentTime - 5);
-      setRewindNotice(true);
-      if (rewindTimerRef.current !== null) window.clearTimeout(rewindTimerRef.current);
-      rewindTimerRef.current = window.setTimeout(() => { setRewindNotice(false); rewindTimerRef.current = null; }, 4000);
+      showNotice('Rewound 5s after break');
     };
     document.addEventListener('visibilitychange', onVis);
     return () => document.removeEventListener('visibilitychange', onVis);
-  }, [getActiveMedia, seekTo]);
+  }, [getActiveMedia, seekTo, showNotice]);
 
   const toggleFullscreen = useCallback(() => {
     if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
@@ -217,11 +252,14 @@ export function VideoStage({
       } else if (key === 'c' && hasCaptions) {
         e.preventDefault();
         onToggleCaptions();
+      } else if (key === 'b' && onQuickBookmark) {
+        e.preventDefault();
+        onQuickBookmark(media?.currentTime ?? lastTimeRef.current);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [blockedMessage, getActiveMedia, hasCaptions, isAudioOnly, onToggleCaptions, seekTo, toggleFullscreen]);
+  }, [blockedMessage, getActiveMedia, hasCaptions, isAudioOnly, onQuickBookmark, onToggleCaptions, seekTo, toggleFullscreen]);
 
   const capturePlayback = (): PendingRestore => {
     const media = getActiveMedia();
@@ -280,6 +318,16 @@ export function VideoStage({
     const media = getActiveMedia();
     if (!media) return;
     const dur = safeDuration(media, lastDurationRef.current);
+
+    // Enforce A-B loop before tracking deltas
+    if (loopA !== null && loopB !== null && loopB > loopA + 0.5 && media.currentTime >= loopB) {
+      media.currentTime = loopA;
+      lastStreamedTimeRef.current = loopA;
+      lastTimeRef.current = loopA;
+      onTimeUpdate(loopA, dur, media.playbackRate);
+      return;
+    }
+
     if (!media.paused && !media.ended && !blockedMessage && onStreamBytes) {
       const prev = lastStreamedTimeRef.current;
       lastStreamedTimeRef.current = media.currentTime;
@@ -307,6 +355,7 @@ export function VideoStage({
     setIsRecovering(false);
     setMediaErrorText(null);
     retriedUrlRef.current = null;
+    onPlaybackStarted?.();
   };
 
   const handlePause = () => {
@@ -328,6 +377,18 @@ export function VideoStage({
     retriedUrlRef.current = mediaUrl;
     void triggerRetry({ time: lastTimeRef.current, rate: lastRateRef.current, play: wasPlayingRef.current });
   };
+
+  const handleSetA = () => {
+    const t = getActiveMedia()?.currentTime ?? lastTimeRef.current;
+    setLoopA(t);
+    if (loopB !== null && t >= loopB - 0.5) setLoopB(null);
+  };
+  const handleSetB = () => {
+    const t = getActiveMedia()?.currentTime ?? lastTimeRef.current;
+    if (loopA === null) { if (t > 0.5) { setLoopA(0); setLoopB(t); } return; }
+    if (t > loopA + 0.5) setLoopB(t);
+  };
+  const clearLoop = () => { setLoopA(null); setLoopB(null); };
 
   const sharedMediaProps = {
     controls: true,
@@ -372,10 +433,10 @@ export function VideoStage({
           <div className={`cc-overlay${isAudioOnly ? ' cc-overlay--audio' : ''}`}><span>{activeCue.text}</span></div>
         )}
 
-        {(isRecovering || rewindNotice) && !blockedMessage && (
+        {(isRecovering || stageNotice) && !blockedMessage && (
           <div className="stage-pills" aria-live="polite">
             {isRecovering && <span className="stage-pill">Refreshing secure stream…</span>}
-            {rewindNotice && <span className="stage-pill stage-pill--accent">Rewound 5s after break</span>}
+            {stageNotice && <span className="stage-pill stage-pill--accent">{stageNotice}</span>}
           </div>
         )}
 
@@ -449,13 +510,51 @@ export function VideoStage({
               CC
             </button>
           )}
+
+          <div className="loop-controls" role="group" aria-label="A-B loop">
+            <button type="button" className={`control-toggle${loopA !== null ? ' control-toggle--active' : ''}`} onClick={handleSetA} title="Set loop start point A">
+              {loopA !== null ? `A ${formatDuration(loopA)}` : 'Set A'}
+            </button>
+            <button type="button" className={`control-toggle${loopB !== null ? ' control-toggle--active' : ''}`} onClick={handleSetB} title="Set loop end point B">
+              {loopB !== null ? `B ${formatDuration(loopB)}` : 'Set B'}
+            </button>
+            {(loopA !== null || loopB !== null) && (
+              <button type="button" className="control-toggle" onClick={clearLoop} title="Clear A-B loop">Clear</button>
+            )}
+          </div>
+
+          <label className="control-select-wrap">
+            <span className="control-label">Sleep</span>
+            <select
+              className="control-select tabular-nums"
+              value={sleepMinutes}
+              onChange={(e) => {
+                const m = Number(e.target.value);
+                setSleepMinutes(m);
+                setSleepEndsAt(m > 0 ? Date.now() + m * 60_000 : null);
+              }}
+              aria-label="Sleep timer"
+            >
+              {SLEEP_OPTIONS.map((m) => <option key={m} value={m}>{m === 0 ? 'Off' : `${m}m`}</option>)}
+            </select>
+          </label>
         </div>
 
         <div className="controls-group controls-group--right">
+          {sleepRemainingSec !== null && (
+            <span className="pill pill--accent tabular-nums" title="Time until sleep timer pauses playback">
+              Sleep {formatDuration(sleepRemainingSec)}
+            </span>
+          )}
           {demoTtlActive && ttlRemaining !== null && (
             <span className={`pill tabular-nums${ttlRemaining <= 10 ? ' pill--warn' : ' pill--muted'}`} title="Signed URL time remaining before expiry">
               URL TTL {ttlRemaining}s
             </span>
+          )}
+          {onQuickBookmark && (
+            <button type="button" className="control-toggle" onClick={() => onQuickBookmark(getActiveMedia()?.currentTime ?? lastTimeRef.current)} title="Add note at current timestamp (B)">
+              + Note
+            </button>
           )}
           <span className="size-readout tabular-nums">{formatQualityLabel(quality)} · {formatBytes(variant.sizeBytes)}</span>
           {!isAudioOnly && (

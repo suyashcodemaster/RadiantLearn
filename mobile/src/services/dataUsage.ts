@@ -3,7 +3,13 @@ import { getDataUsage, saveDataUsage, type DataUsageState } from '../lib/storage
 
 const MB = 1024 * 1024;
 const GB = 1024 * 1024 * 1024;
-const QUALITY_ORDER: readonly QualityOption[] = ['audio', '360p', '480p', '720p', '1080p'];
+const QUALITY_RANK = new Map<QualityOption, number>([
+  ['audio', 0],
+  ['360p', 1],
+  ['480p', 2],
+  ['720p', 3],
+  ['1080p', 4],
+]);
 
 let updateQueue: Promise<unknown> = Promise.resolve();
 const dataUsageListeners = new Set<(state: DataUsageState) => void>();
@@ -28,25 +34,14 @@ export function pickDefaultQuality(
   preferred?: QualityOption,
 ): QualityOption | null {
   if (variants.length === 0) return null;
-  if (preferred && variants.some((v) => v.quality === preferred)) return preferred;
-  const target: QualityOption = isCellular ? '480p' : '720p';
-  if (variants.some((v) => v.quality === target)) return target;
+  const available = new Set(variants.map((v) => v.quality));
+  if (preferred && available.has(preferred)) return preferred;
 
-  const targetIdx = QUALITY_ORDER.indexOf(target);
-  let best = variants[0].quality;
-  let bestDist = Infinity;
-  let bestRank = Infinity;
-  for (const v of variants) {
-    const rank = QUALITY_ORDER.indexOf(v.quality);
-    if (rank === -1) continue;
-    const dist = Math.abs(rank - targetIdx);
-    if (dist < bestDist || (dist === bestDist && rank < bestRank)) {
-      best = v.quality;
-      bestDist = dist;
-      bestRank = rank;
-    }
-  }
-  return best;
+  const targetRank = QUALITY_RANK.get(isCellular ? '480p' : '720p') ?? 2;
+  const ranked = variants
+    .map((v) => ({ quality: v.quality, rank: QUALITY_RANK.get(v.quality) ?? Number.MAX_SAFE_INTEGER }))
+    .sort((a, b) => Math.abs(a.rank - targetRank) - Math.abs(b.rank - targetRank) || a.rank - b.rank);
+  return ranked[0]?.quality ?? variants[0].quality;
 }
 
 export function addDataUsage(lectureId: string, bytes: number, isCellular: boolean): Promise<DataUsageState> {

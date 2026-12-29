@@ -6,6 +6,7 @@ import { CLOCK_SKEW_TOLERANCE_MS, LECTURES_DIR_NAME } from '../config';
 import { logDebug } from '../lib/debugLog';
 import {
   clearAllLocalData,
+  flushStorageWrites,
   getLastVerifiedServerTime,
   getOfflineLease,
   getSettings,
@@ -146,6 +147,7 @@ export async function secureLogout(): Promise<void> {
   };
 
   await runStep('abortDownloads', () => abortAllDownloads());
+  await runStep('flushStorageWrites', () => flushStorageWrites());
   await runStep('deleteLecturesDir', () => {
     const dir = new Directory(Paths.document, LECTURES_DIR_NAME);
     if (dir.exists) dir.delete();

@@ -1,5 +1,5 @@
 import NetInfo from '@react-native-community/netinfo';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -13,7 +13,7 @@ import {
   View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import type { DownloadRecord, Lecture, QualityOption } from '../../../shared/contracts';
+import type { DownloadRecord, Lecture, QualityOption, StudyStreakState } from '../../../shared/contracts';
 import { QualitySheet } from '../components/QualitySheet';
 import { DEFAULT_DAILY_CAP_MB, STORAGE_SAVER_THRESHOLD } from '../config';
 import { ApiError, fetchLectures, refreshOfflineLease } from '../lib/api';
@@ -22,11 +22,13 @@ import {
   getCachedLectures,
   getDataUsage,
   getSettings,
+  getStudyStreak,
   saveCachedLectures,
   saveOfflineLease,
   saveProgress,
   subscribeProgress,
   subscribeSettings,
+  subscribeStudyStreak,
   type LectureProgress,
   type UserSettings,
 } from '../lib/storage';
@@ -34,6 +36,8 @@ import { formatBytes, pickDefaultQuality, subscribeDataUsage } from '../services
 import {
   deleteDownloadedLecture,
   downloadLecture,
+  enqueueDownloads,
+  getQueuedLectureIds,
   pauseDownload,
   resumeDownload,
   subscribeDownloads,
@@ -52,6 +56,7 @@ interface OfflineStatus {
   reason?: 'NO_LEASE' | 'EXPIRED' | 'CLOCK_TAMPERED';
 }
 
+const MB = 1024 * 1024;
 const QUALITY_LABELS: Record<QualityOption, string> = {
   audio: 'Audio-Only',
   '360p': '360p',
@@ -59,8 +64,6 @@ const QUALITY_LABELS: Record<QualityOption, string> = {
   '720p': '720p',
   '1080p': '1080p',
 };
-
-const MB = 1024 * 1024;
 const DEFAULT_SETTINGS: UserSettings = {
   wifiOnlyDownloads: true,
   dailyCellularCapMb: DEFAULT_DAILY_CAP_MB,
@@ -80,19 +83,217 @@ function formatDuration(totalSeconds: number): string {
   return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${sec}` : `${m}:${sec}`;
 }
 
+interface LectureRowProps {
+  lecture: Lecture;
+  record?: DownloadRecord;
+  progress?: LectureProgress;
+  isQueued: boolean;
+  isCellular: boolean;
+  preferredQ: QualityOption;
+  subscriptionLocked: boolean;
+  offlineAllowed: boolean;
+  onStream: (lecture: Lecture) => void;
+  onDownload: (lecture: Lecture) => void;
+  onPlayOffline: (lecture: Lecture, record: DownloadRecord) => void;
+  onPause: (lectureId: string) => void;
+  onResume: (lecture: Lecture, quality: QualityOption) => void;
+  onDelete: (lecture: Lecture, storageSaver?: boolean) => void;
+  onDismissSaver: (lectureId: string, progress: LectureProgress) => void;
+}
+
+const LectureRow = memo(function LectureRow({
+  lecture,
+  record,
+  progress,
+  isQueued,
+  isCellular,
+  preferredQ,
+  subscriptionLocked,
+  offlineAllowed,
+  onStream,
+  onDownload,
+  onPlayOffline,
+  onPause,
+  onResume,
+  onDelete,
+  onDismissSaver,
+}: LectureRowProps): React.JSX.Element {
+  const isPlaceholder = lecture.variants.length === 0;
+  const defaultQ = pickDefaultQuality(lecture.variants, isCellular, preferredQ);
+  const defaultVariant = defaultQ ? lecture.variants.find((v) => v.quality === defaultQ) : undefined;
+  const watchedRatio =
+    progress && progress.durationSeconds > 0
+      ? Math.min(1, Math.max(0, progress.positionSeconds / progress.durationSeconds))
+      : 0;
+  const showStorageSaver =
+    record?.status === 'completed' && watchedRatio >= STORAGE_SAVER_THRESHOLD && !progress?.completedPromptDismissed;
+  const dlRatio = record && record.totalBytes > 0 ? Math.min(1, Math.max(0, record.downloadedBytes / record.totalBytes)) : 0;
+
+  return (
+    <View style={s.card}>
+      <View style={s.rowBetween}>
+        <Text style={s.lectureTitle}>{lecture.title}</Text>
+        {isPlaceholder ? (
+          <View style={s.soonBadge}><Text style={s.soonText}>Coming soon</Text></View>
+        ) : (
+          <View style={s.rowRightMeta}>
+            <Text style={s.mutedSmall}>{formatDuration(lecture.durationSeconds)}</Text>
+            {defaultVariant ? (
+              <Text style={s.sizeMeta}>
+                {QUALITY_LABELS[defaultVariant.quality]} · {formatBytes(defaultVariant.sizeBytes)}
+              </Text>
+            ) : null}
+          </View>
+        )}
+      </View>
+
+      <Text style={s.lectureDesc}>
+        {isPlaceholder ? 'Upcoming lecture — releasing soon' : lecture.description}
+      </Text>
+
+      {isQueued && record?.status !== 'downloading' && record?.status !== 'completed' ? (
+        <View style={s.queuedBadge}><Text style={s.queuedText}>Queued for download</Text></View>
+      ) : null}
+
+      {!isPlaceholder && progress && progress.durationSeconds > 0 ? (
+        <View style={s.progressWrap}>
+          <View style={s.track}><View style={[s.fillBlue, { width: `${Math.round(watchedRatio * 100)}%` }]} /></View>
+          <Text style={s.mutedSmall}>
+            Watched {formatDuration(progress.positionSeconds)} / {formatDuration(progress.durationSeconds)}
+          </Text>
+        </View>
+      ) : null}
+
+      {isPlaceholder ? (
+        <View style={s.actions}>
+          <TouchableOpacity style={[s.actBtn, s.actDisabled]} disabled><Text style={s.actDisabledText}>Stream</Text></TouchableOpacity>
+          <TouchableOpacity style={[s.actBtn, s.actDisabled]} disabled><Text style={s.actDisabledText}>Download</Text></TouchableOpacity>
+        </View>
+      ) : (
+        <>
+          {record && record.status !== 'idle' ? (
+            <View style={s.dlBox}>
+              {record.status === 'downloading' ? (
+                <>
+                  <View style={s.rowBetween}>
+                    <Text style={s.dlText}>Downloading {QUALITY_LABELS[record.quality]}</Text>
+                    <Text style={s.mutedSmall}>{formatBytes(record.downloadedBytes)} / {formatBytes(record.totalBytes)}</Text>
+                  </View>
+                  <View style={s.track}><View style={[s.fillGreen, { width: `${Math.round(dlRatio * 100)}%` }]} /></View>
+                  <View style={s.inlineRow}>
+                    <TouchableOpacity style={s.smBtnSec} onPress={() => onPause(lecture.id)}>
+                      <Text style={s.smTextSec}>Pause</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity style={s.smBtnDanger} onPress={() => onDelete(lecture)}>
+                      <Text style={s.smTextDanger}>Cancel</Text>
+                    </TouchableOpacity>
+                  </View>
+                </>
+              ) : record.status === 'completed' ? (
+                <Text style={s.okText}>Downloaded ({QUALITY_LABELS[record.quality]}) · {formatBytes(record.totalBytes)}</Text>
+              ) : (
+                <>
+                  <Text style={record.status === 'error' ? s.errText : s.dlText}>
+                    {record.status === 'error'
+                      ? (record.errorMessage ?? 'Download failed.')
+                      : `Paused (${QUALITY_LABELS[record.quality]}) · ${formatBytes(record.downloadedBytes)} / ${formatBytes(record.totalBytes)}`}
+                  </Text>
+                  <View style={s.inlineRow}>
+                    <TouchableOpacity
+                      style={[s.smBtnPri, subscriptionLocked && s.dim]}
+                      disabled={subscriptionLocked}
+                      onPress={() => onResume(lecture, record.quality)}
+                    >
+                      <Text style={s.darkBtnText}>{record.status === 'error' ? 'Retry' : 'Resume'}</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity style={s.smBtnDanger} onPress={() => onDelete(lecture)}>
+                      <Text style={s.smTextDanger}>Delete</Text>
+                    </TouchableOpacity>
+                  </View>
+                </>
+              )}
+            </View>
+          ) : null}
+
+          {showStorageSaver && record && progress ? (
+            <View style={[s.banner, s.bannerInfo, { marginTop: 10, gap: 6 }]}>
+              <Text style={s.infoTitle}>Storage Saver</Text>
+              <Text style={s.infoBody}>
+                Finished this lecture. Delete the offline copy ({formatBytes(record.totalBytes)}) to free space? Watch progress will be kept.
+              </Text>
+              <View style={s.inlineRow}>
+                <TouchableOpacity style={s.smBtnDanger} onPress={() => onDelete(lecture, true)}>
+                  <Text style={s.smTextDanger}>Delete Copy</Text>
+                </TouchableOpacity>
+                <TouchableOpacity style={s.smBtnSec} onPress={() => onDismissSaver(lecture.id, progress)}>
+                  <Text style={s.smTextSec}>Keep</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          ) : null}
+
+          <View style={s.actions}>
+            {record?.status === 'completed' ? (
+              <>
+                <TouchableOpacity
+                  style={[s.actBtn, s.actGreen, (subscriptionLocked || !offlineAllowed) && s.dim]}
+                  disabled={subscriptionLocked}
+                  onPress={() => onPlayOffline(lecture, record)}
+                >
+                  <Text style={s.darkBtnText}>Play Offline</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[s.actBtn, s.actSec, subscriptionLocked && s.dim]}
+                  disabled={subscriptionLocked}
+                  onPress={() => onStream(lecture)}
+                >
+                  <Text style={s.secBtnText}>Stream</Text>
+                </TouchableOpacity>
+                <TouchableOpacity style={s.smBtnDanger} onPress={() => onDelete(lecture)}>
+                  <Text style={s.smTextDanger}>Delete</Text>
+                </TouchableOpacity>
+              </>
+            ) : (
+              <>
+                <TouchableOpacity
+                  style={[s.actBtn, s.actBlue, subscriptionLocked && s.dim]}
+                  disabled={subscriptionLocked}
+                  onPress={() => onStream(lecture)}
+                >
+                  <Text style={s.darkBtnText}>Stream</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[s.actBtn, s.actSec, subscriptionLocked && s.dim]}
+                  disabled={subscriptionLocked}
+                  onPress={() => onDownload(lecture)}
+                >
+                  <Text style={s.secBtnText}>Download</Text>
+                </TouchableOpacity>
+              </>
+            )}
+          </View>
+        </>
+      )}
+    </View>
+  );
+});
+
 export function CourseScreen({ onPlayLecture, onOpenSettings, onSessionConflict }: CourseScreenProps): React.JSX.Element {
   const [lectures, setLectures] = useState<Lecture[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [downloads, setDownloads] = useState<Record<string, DownloadRecord>>({});
+  const [queuedIds, setQueuedIds] = useState<Set<string>>(() => new Set(getQueuedLectureIds()));
   const [progressMap, setProgressMap] = useState<Record<string, LectureProgress>>({});
   const [settings, setSettings] = useState<UserSettings>(DEFAULT_SETTINGS);
+  const [streak, setStreak] = useState<StudyStreakState>({ currentStreak: 0, longestStreak: 0, lastStudyDateKey: null });
   const [usedTodayBytes, setUsedTodayBytes] = useState(0);
   const [isOnline, setIsOnline] = useState(true);
   const [isCellular, setIsCellular] = useState(false);
   const [offlineStatus, setOfflineStatus] = useState<OfflineStatus>({ allowed: false, daysLeft: 0, reason: 'NO_LEASE' });
   const [refreshingLicenses, setRefreshingLicenses] = useState(false);
+  const [queueingBatch, setQueueingBatch] = useState(false);
   const [licenseBanner, setLicenseBanner] = useState<string | null>(null);
   const [serverSubExpired, setServerSubExpired] = useState(false);
   const [sessionConflictVisible, setSessionConflictVisible] = useState(false);
@@ -103,9 +304,11 @@ export function CourseScreen({ onPlayLecture, onOpenSettings, onSessionConflict 
   });
 
   const licenseInFlightRef = useRef(false);
+  const batchInFlightRef = useRef(false);
   const lectureActionRef = useRef<Set<string>>(new Set());
   const conflictAckRef = useRef(false);
   const subscriptionLocked = serverSubExpired || settings.demoSubscriptionExpired;
+  const preferredQ = isCellular ? settings.defaultCellularQuality : settings.defaultWifiQuality;
 
   const handleApiError = useCallback((err: unknown): boolean => {
     if (err instanceof ApiError && err.status === 403 && err.code === 'SUBSCRIPTION_EXPIRED') {
@@ -120,16 +323,19 @@ export function CourseScreen({ onPlayLecture, onOpenSettings, onSessionConflict 
   }, []);
 
   const refreshLocalMeta = useCallback(async () => {
-    const [loadedSettings, loadedProgress, usage, offline] = await Promise.all([
+    const [loadedSettings, loadedProgress, usage, offline, loadedStreak] = await Promise.all([
       getSettings(),
       getAllProgress(),
       getDataUsage(),
       checkOfflineAccess(),
+      getStudyStreak(),
     ]);
     setSettings(loadedSettings);
     setProgressMap(loadedProgress);
     setUsedTodayBytes(usage.dailyCellularBytes);
     setOfflineStatus(offline);
+    setStreak(loadedStreak);
+    setQueuedIds(new Set(getQueuedLectureIds()));
   }, []);
 
   const loadLectures = useCallback(
@@ -174,6 +380,7 @@ export function CourseScreen({ onPlayLecture, onOpenSettings, onSessionConflict 
     });
     const unsubDl = subscribeDownloads((records) => {
       setDownloads(records);
+      setQueuedIds(new Set(getQueuedLectureIds()));
       void getDataUsage()
         .then((u) => setUsedTodayBytes(u.dailyCellularBytes))
         .catch((err) => console.warn('Failed to refresh data usage:', err));
@@ -186,6 +393,7 @@ export function CourseScreen({ onPlayLecture, onOpenSettings, onSessionConflict 
     });
     const unsubProg = subscribeProgress(setProgressMap);
     const unsubUsage = subscribeDataUsage((u) => setUsedTodayBytes(u.dailyCellularBytes));
+    const unsubStreak = subscribeStudyStreak(setStreak);
     const appSub = AppState.addEventListener('change', (st) => {
       if (st === 'active') void refreshLocalMeta();
     });
@@ -203,11 +411,12 @@ export function CourseScreen({ onPlayLecture, onOpenSettings, onSessionConflict 
       unsubSettings();
       unsubProg();
       unsubUsage();
+      unsubStreak();
       appSub.remove();
     };
   }, [loadLectures, refreshLocalMeta]);
 
-  const handleRefreshAllLicenses = async (): Promise<void> => {
+  const handleRefreshAllLicenses = useCallback(async (): Promise<void> => {
     if (licenseInFlightRef.current || !isOnline) return;
     licenseInFlightRef.current = true;
     setRefreshingLicenses(true);
@@ -228,9 +437,62 @@ export function CourseScreen({ onPlayLecture, onOpenSettings, onSessionConflict 
       licenseInFlightRef.current = false;
       setRefreshingLicenses(false);
     }
-  };
+  }, [handleApiError, isOnline, loadLectures]);
 
-  const runAction = async (lectureId: string, fn: () => Promise<void>): Promise<void> => {
+  const remainingToDownload = useMemo(
+    () =>
+      lectures.filter(
+        (l) =>
+          l.variants.length > 0 &&
+          downloads[l.id]?.status !== 'completed' &&
+          downloads[l.id]?.status !== 'downloading' &&
+          !queuedIds.has(l.id),
+      ),
+    [downloads, lectures, queuedIds],
+  );
+
+  const handleDownloadRemaining = useCallback(async (): Promise<void> => {
+    if (batchInFlightRef.current || subscriptionLocked || remainingToDownload.length === 0) return;
+    if (!isOnline) {
+      Alert.alert('Offline', 'Connect to Wi-Fi to queue remaining downloads.');
+      return;
+    }
+    if (settings.wifiOnlyDownloads && isCellular) {
+      Alert.alert(
+        'Wi-Fi Required',
+        'Connect to Wi-Fi to batch-download remaining lectures, or turn off "Wi-Fi-only downloads" in Settings.',
+        [{ text: 'Cancel', style: 'cancel' }, { text: 'Open Settings', onPress: onOpenSettings }],
+      );
+      return;
+    }
+    batchInFlightRef.current = true;
+    setQueueingBatch(true);
+    setLicenseBanner(null);
+    try {
+      const items = remainingToDownload
+        .map((lecture) => ({
+          lecture,
+          quality: pickDefaultQuality(lecture.variants, isCellular, preferredQ),
+        }))
+        .filter((item): item is { lecture: Lecture; quality: QualityOption } => item.quality !== null);
+      const result = await enqueueDownloads(items);
+      setQueuedIds(new Set(getQueuedLectureIds()));
+      setLicenseBanner(
+        result.queued > 0
+          ? `Queued ${result.queued} lecture${result.queued === 1 ? '' : 's'} for download${result.skipped > 0 ? ` (${result.skipped} skipped)` : ''}.`
+          : 'All available lectures are already downloaded or queued.',
+      );
+    } catch (err) {
+      if (!handleApiError(err)) {
+        Alert.alert('Queue Failed', err instanceof Error ? err.message : 'Could not queue downloads.');
+      }
+    } finally {
+      batchInFlightRef.current = false;
+      setQueueingBatch(false);
+    }
+  }, [handleApiError, isCellular, isOnline, onOpenSettings, preferredQ, remainingToDownload, settings.wifiOnlyDownloads, subscriptionLocked]);
+
+  const runAction = useCallback(async (lectureId: string, fn: () => Promise<void>): Promise<void> => {
     if (lectureActionRef.current.has(lectureId)) return;
     lectureActionRef.current.add(lectureId);
     try {
@@ -242,9 +504,9 @@ export function CourseScreen({ onPlayLecture, onOpenSettings, onSessionConflict 
     } finally {
       lectureActionRef.current.delete(lectureId);
     }
-  };
+  }, [handleApiError]);
 
-  const openQualitySheet = async (lecture: Lecture, mode: 'stream' | 'download'): Promise<void> => {
+  const openQualitySheet = useCallback(async (lecture: Lecture, mode: 'stream' | 'download'): Promise<void> => {
     if (subscriptionLocked || lecture.variants.length === 0) return;
     if (!isOnline) {
       Alert.alert(
@@ -263,9 +525,9 @@ export function CourseScreen({ onPlayLecture, onOpenSettings, onSessionConflict 
     }
     setUsedTodayBytes((await getDataUsage()).dailyCellularBytes);
     setQualitySheet({ visible: true, lecture, mode });
-  };
+  }, [isCellular, isOnline, onOpenSettings, settings.wifiOnlyDownloads, subscriptionLocked]);
 
-  const confirmDelete = (lecture: Lecture, storageSaver = false): void => {
+  const confirmDelete = useCallback((lecture: Lecture, storageSaver = false): void => {
     Alert.alert(
       'Delete Offline Copy?',
       storageSaver
@@ -276,23 +538,100 @@ export function CourseScreen({ onPlayLecture, onOpenSettings, onSessionConflict 
         { text: 'Delete', style: 'destructive', onPress: () => { void runAction(lecture.id, () => deleteDownloadedLecture(lecture.id)); } },
       ],
     );
-  };
+  }, [runAction]);
 
-  const handlePlayOffline = (lecture: Lecture, record: DownloadRecord): void => {
+  const handlePlayOffline = useCallback((lecture: Lecture, record: DownloadRecord): void => {
     if (subscriptionLocked) {
       Alert.alert('Subscription Expired', 'Renew your subscription to unlock offline playback.');
       return;
     }
     if (!offlineStatus.allowed) {
-      const msg =
+      Alert.alert(
+        'Offline Access Locked',
         offlineStatus.reason === 'CLOCK_TAMPERED'
           ? 'Your device clock appears to have moved backward. Connect online and refresh licenses.'
-          : 'Your offline access license has expired. Connect online and tap Refresh All Licenses.';
-      Alert.alert('Offline Access Locked', msg);
+          : 'Your offline access license has expired. Connect online and tap Refresh All Licenses.',
+      );
       return;
     }
     onPlayLecture(lecture, record.quality, true, record.localUri);
-  };
+  }, [offlineStatus.allowed, offlineStatus.reason, onPlayLecture, subscriptionLocked]);
+
+  const continueWatching = useMemo(() => {
+    let best: { lecture: Lecture; progress: LectureProgress } | null = null;
+    for (const lecture of lectures) {
+      if (lecture.variants.length === 0) continue;
+      const p = progressMap[lecture.id];
+      if (!p || p.durationSeconds <= 0 || p.positionSeconds <= 5) continue;
+      if (p.positionSeconds / p.durationSeconds >= STORAGE_SAVER_THRESHOLD) continue;
+      if (!best || p.updatedAt > best.progress.updatedAt) best = { lecture, progress: p };
+    }
+    return best;
+  }, [lectures, progressMap]);
+
+  const handleResumeContinue = useCallback((): void => {
+    if (!continueWatching || subscriptionLocked) return;
+    const { lecture, progress } = continueWatching;
+    const rec = downloads[lecture.id];
+    if (rec?.status === 'completed') {
+      handlePlayOffline(lecture, rec);
+      return;
+    }
+    if (!isOnline) {
+      Alert.alert('Offline', 'Connect to the internet to resume streaming this lecture.');
+      return;
+    }
+    const q = pickDefaultQuality(lecture.variants, isCellular, progress.lastQuality) ?? preferredQ;
+    onPlayLecture(lecture, q, false);
+  }, [continueWatching, downloads, handlePlayOffline, isCellular, isOnline, onPlayLecture, preferredQ, subscriptionLocked]);
+
+  const handleStreamRow = useCallback((l: Lecture) => { void openQualitySheet(l, 'stream'); }, [openQualitySheet]);
+  const handleDownloadRow = useCallback((l: Lecture) => { void openQualitySheet(l, 'download'); }, [openQualitySheet]);
+  const handlePauseRow = useCallback((id: string) => { void runAction(id, () => pauseDownload(id)); }, [runAction]);
+  const handleResumeRow = useCallback((l: Lecture, q: QualityOption) => { void runAction(l.id, () => resumeDownload(l, q)); }, [runAction]);
+  const handleDismissSaver = useCallback((id: string, p: LectureProgress) => {
+    void saveProgress(id, { ...p, completedPromptDismissed: true });
+  }, []);
+
+  const renderLectureItem = useCallback(
+    ({ item }: { item: Lecture }) => (
+      <LectureRow
+        lecture={item}
+        record={downloads[item.id]}
+        progress={progressMap[item.id]}
+        isQueued={queuedIds.has(item.id)}
+        isCellular={isCellular}
+        preferredQ={preferredQ}
+        subscriptionLocked={subscriptionLocked}
+        offlineAllowed={offlineStatus.allowed}
+        onStream={handleStreamRow}
+        onDownload={handleDownloadRow}
+        onPlayOffline={handlePlayOffline}
+        onPause={handlePauseRow}
+        onResume={handleResumeRow}
+        onDelete={confirmDelete}
+        onDismissSaver={handleDismissSaver}
+      />
+    ),
+    [
+      confirmDelete,
+      downloads,
+      handleDismissSaver,
+      handleDownloadRow,
+      handlePauseRow,
+      handlePlayOffline,
+      handleResumeRow,
+      handleStreamRow,
+      isCellular,
+      offlineStatus.allowed,
+      preferredQ,
+      progressMap,
+      queuedIds,
+      subscriptionLocked,
+    ],
+  );
+
+  const keyExtractor = useCallback((item: Lecture) => item.id, []);
 
   const renderRefreshBtn = (wide = false): React.JSX.Element => (
     <TouchableOpacity
@@ -300,11 +639,7 @@ export function CourseScreen({ onPlayLecture, onOpenSettings, onSessionConflict 
       disabled={!isOnline || refreshingLicenses}
       onPress={() => { void handleRefreshAllLicenses(); }}
     >
-      {refreshingLicenses ? (
-        <ActivityIndicator size="small" color="#0F172A" />
-      ) : (
-        <Text style={s.darkBtnText}>Refresh All Licenses</Text>
-      )}
+      {refreshingLicenses ? <ActivityIndicator size="small" color="#0F172A" /> : <Text style={s.darkBtnText}>Refresh All Licenses</Text>}
     </TouchableOpacity>
   );
 
@@ -334,191 +669,26 @@ export function CourseScreen({ onPlayLecture, onOpenSettings, onSessionConflict 
     );
   };
 
-  const renderDownloadBox = (lecture: Lecture, rec: DownloadRecord): React.JSX.Element | null => {
-    if (rec.status === 'idle') return null;
-    const label = QUALITY_LABELS[rec.quality];
-    const ratio = rec.totalBytes > 0 ? Math.min(1, Math.max(0, rec.downloadedBytes / rec.totalBytes)) : 0;
-    const width = `${Math.round(ratio * 100)}%` as const;
-    return (
-      <View style={s.dlBox}>
-        {rec.status === 'downloading' ? (
-          <>
-            <View style={s.rowBetween}>
-              <Text style={s.dlText}>Downloading {label}</Text>
-              <Text style={s.mutedSmall}>{formatBytes(rec.downloadedBytes)} / {formatBytes(rec.totalBytes)}</Text>
-            </View>
-            <View style={s.track}><View style={[s.fillGreen, { width }]} /></View>
-            <View style={s.inlineRow}>
-              <TouchableOpacity style={s.smBtnSec} onPress={() => { void runAction(lecture.id, () => pauseDownload(lecture.id)); }}>
-                <Text style={s.smTextSec}>Pause</Text>
-              </TouchableOpacity>
-              <TouchableOpacity style={s.smBtnDanger} onPress={() => confirmDelete(lecture)}>
-                <Text style={s.smTextDanger}>Cancel</Text>
-              </TouchableOpacity>
-            </View>
-          </>
-        ) : rec.status === 'completed' ? (
-          <Text style={s.okText}>Downloaded ({label}) · {formatBytes(rec.totalBytes)}</Text>
-        ) : (
-          <>
-            <Text style={rec.status === 'error' ? s.errText : s.dlText}>
-              {rec.status === 'error'
-                ? (rec.errorMessage ?? 'Download failed.')
-                : `Paused (${label}) · ${formatBytes(rec.downloadedBytes)} / ${formatBytes(rec.totalBytes)}`}
-            </Text>
-            <View style={s.inlineRow}>
-              <TouchableOpacity
-                style={[s.smBtnPri, subscriptionLocked && s.dim]}
-                disabled={subscriptionLocked}
-                onPress={() => { void runAction(lecture.id, () => resumeDownload(lecture, rec.quality)); }}
-              >
-                <Text style={s.darkBtnText}>{rec.status === 'error' ? 'Retry' : 'Resume'}</Text>
-              </TouchableOpacity>
-              <TouchableOpacity style={s.smBtnDanger} onPress={() => confirmDelete(lecture)}>
-                <Text style={s.smTextDanger}>Delete</Text>
-              </TouchableOpacity>
-            </View>
-          </>
-        )}
-      </View>
-    );
-  };
-
-  const renderLecture = ({ item: lecture }: { item: Lecture }): React.JSX.Element => {
-    const isPlaceholder = lecture.variants.length === 0;
-    const preferredQ = isCellular ? settings.defaultCellularQuality : settings.defaultWifiQuality;
-    const defaultQ = pickDefaultQuality(lecture.variants, isCellular, preferredQ);
-    const defaultVariant = defaultQ ? lecture.variants.find((v) => v.quality === defaultQ) : undefined;
-    const record = downloads[lecture.id];
-    const progress = progressMap[lecture.id];
-    const watchedRatio =
-      progress && progress.durationSeconds > 0
-        ? Math.min(1, Math.max(0, progress.positionSeconds / progress.durationSeconds))
-        : 0;
-    const showStorageSaver =
-      record?.status === 'completed' &&
-      watchedRatio >= STORAGE_SAVER_THRESHOLD &&
-      !progress?.completedPromptDismissed;
-    const watchWidth = `${Math.round(watchedRatio * 100)}%` as const;
-
-    return (
-      <View style={s.card}>
-        <View style={s.rowBetween}>
-          <Text style={s.lectureTitle}>{lecture.title}</Text>
-          {isPlaceholder ? (
-            <View style={s.soonBadge}><Text style={s.soonText}>Coming soon</Text></View>
-          ) : (
-            <View style={s.rowRightMeta}>
-              <Text style={s.mutedSmall}>{formatDuration(lecture.durationSeconds)}</Text>
-              {defaultVariant ? (
-                <Text style={s.sizeMeta}>
-                  {QUALITY_LABELS[defaultVariant.quality]} · {formatBytes(defaultVariant.sizeBytes)}
-                </Text>
-              ) : null}
-            </View>
-          )}
-        </View>
-
-        <Text style={s.lectureDesc}>
-          {isPlaceholder ? 'Upcoming lecture — releasing soon' : lecture.description}
-        </Text>
-
-        {!isPlaceholder && progress && progress.durationSeconds > 0 ? (
-          <View style={s.progressWrap}>
-            <View style={s.track}><View style={[s.fillBlue, { width: watchWidth }]} /></View>
-            <Text style={s.mutedSmall}>
-              Watched {formatDuration(progress.positionSeconds)} / {formatDuration(progress.durationSeconds)}
-            </Text>
-          </View>
-        ) : null}
-
-        {isPlaceholder ? (
-          <View style={s.actions}>
-            <TouchableOpacity style={[s.actBtn, s.actDisabled]} disabled><Text style={s.actDisabledText}>Stream</Text></TouchableOpacity>
-            <TouchableOpacity style={[s.actBtn, s.actDisabled]} disabled><Text style={s.actDisabledText}>Download</Text></TouchableOpacity>
-          </View>
-        ) : (
-          <>
-            {record ? renderDownloadBox(lecture, record) : null}
-
-            {showStorageSaver && record ? (
-              <View style={[s.banner, s.bannerInfo, { marginTop: 10, gap: 6 }]}>
-                <Text style={s.infoTitle}>Storage Saver</Text>
-                <Text style={s.infoBody}>
-                  Finished this lecture. Delete the offline copy ({formatBytes(record.totalBytes)}) to free space? Watch progress will be kept.
-                </Text>
-                <View style={s.inlineRow}>
-                  <TouchableOpacity style={s.smBtnDanger} onPress={() => confirmDelete(lecture, true)}>
-                    <Text style={s.smTextDanger}>Delete Copy</Text>
-                  </TouchableOpacity>
-                  <TouchableOpacity
-                    style={s.smBtnSec}
-                    onPress={() => {
-                      if (progress) void saveProgress(lecture.id, { ...progress, completedPromptDismissed: true });
-                    }}
-                  >
-                    <Text style={s.smTextSec}>Keep</Text>
-                  </TouchableOpacity>
-                </View>
-              </View>
-            ) : null}
-
-            <View style={s.actions}>
-              {record?.status === 'completed' ? (
-                <>
-                  <TouchableOpacity
-                    style={[s.actBtn, s.actGreen, (subscriptionLocked || !offlineStatus.allowed) && s.dim]}
-                    disabled={subscriptionLocked}
-                    onPress={() => handlePlayOffline(lecture, record)}
-                  >
-                    <Text style={s.darkBtnText}>Play Offline</Text>
-                  </TouchableOpacity>
-                  <TouchableOpacity
-                    style={[s.actBtn, s.actSec, subscriptionLocked && s.dim]}
-                    disabled={subscriptionLocked}
-                    onPress={() => { void openQualitySheet(lecture, 'stream'); }}
-                  >
-                    <Text style={s.secBtnText}>Stream</Text>
-                  </TouchableOpacity>
-                  <TouchableOpacity style={s.smBtnDanger} onPress={() => confirmDelete(lecture)}>
-                    <Text style={s.smTextDanger}>Delete</Text>
-                  </TouchableOpacity>
-                </>
-              ) : (
-                <>
-                  <TouchableOpacity
-                    style={[s.actBtn, s.actBlue, subscriptionLocked && s.dim]}
-                    disabled={subscriptionLocked}
-                    onPress={() => { void openQualitySheet(lecture, 'stream'); }}
-                  >
-                    <Text style={s.darkBtnText}>Stream</Text>
-                  </TouchableOpacity>
-                  <TouchableOpacity
-                    style={[s.actBtn, s.actSec, subscriptionLocked && s.dim]}
-                    disabled={subscriptionLocked}
-                    onPress={() => { void openQualitySheet(lecture, 'download'); }}
-                  >
-                    <Text style={s.secBtnText}>Download</Text>
-                  </TouchableOpacity>
-                </>
-              )}
-            </View>
-          </>
-        )}
-      </View>
-    );
-  };
-
   const capBytes = settings.dailyCellularCapMb * MB;
   const capRatio = capBytes > 0 ? Math.min(1, Math.max(0, usedTodayBytes / capBytes)) : 0;
   const capOver = capBytes > 0 && usedTodayBytes > capBytes;
-  const capBarWidth = `${Math.round(capRatio * 100)}%` as const;
+  const continueRatio =
+    continueWatching && continueWatching.progress.durationSeconds > 0
+      ? Math.min(1, Math.max(0, continueWatching.progress.positionSeconds / continueWatching.progress.durationSeconds))
+      : 0;
 
   return (
     <SafeAreaView style={s.safe} edges={['top', 'bottom']}>
       <View style={s.topBar}>
         <View>
-          <Text style={s.headerTitle}>RadiantLearn</Text>
+          <View style={s.brandRow}>
+            <Text style={s.headerTitle}>RadiantLearn</Text>
+            {streak.currentStreak >= 1 ? (
+              <View style={s.streakPill}>
+                <Text style={s.streakText}>{streak.currentStreak}-day streak</Text>
+              </View>
+            ) : null}
+          </View>
           <Text style={s.mutedSmall}>
             {!isOnline ? 'Offline mode' : isCellular ? 'Connected via Cellular' : 'Connected via Wi-Fi'}
           </Text>
@@ -534,21 +704,23 @@ export function CourseScreen({ onPlayLecture, onOpenSettings, onSessionConflict 
             <Text style={[s.dataBarText, capOver && s.warnTextInline]}>
               Today&apos;s data: {formatBytes(usedTodayBytes)} / {formatBytes(capBytes)}
             </Text>
-            <Text style={s.mutedSmall}>
-              Default: {QUALITY_LABELS[isCellular ? settings.defaultCellularQuality : settings.defaultWifiQuality]}
-            </Text>
+            <Text style={s.mutedSmall}>Default: {QUALITY_LABELS[preferredQ]}</Text>
           </View>
           <View style={s.track}>
-            <View style={[capOver ? s.fillWarn : s.fillBlue, { width: capBarWidth }]} />
+            <View style={[capOver ? s.fillWarn : s.fillBlue, { width: `${Math.round(capRatio * 100)}%` }]} />
           </View>
         </View>
       ) : null}
 
       <FlatList
         data={lectures}
-        keyExtractor={(item) => item.id}
-        renderItem={renderLecture}
+        keyExtractor={keyExtractor}
+        renderItem={renderLectureItem}
         contentContainerStyle={s.list}
+        initialNumToRender={8}
+        maxToRenderPerBatch={6}
+        windowSize={7}
+        removeClippedSubviews
         refreshControl={
           <RefreshControl
             refreshing={refreshing}
@@ -571,7 +743,45 @@ export function CourseScreen({ onPlayLecture, onOpenSettings, onSessionConflict 
                 </Text>
               </View>
             ) : null}
+
+            {continueWatching && !subscriptionLocked ? (
+              <View style={s.continueCard}>
+                <View style={s.rowBetween}>
+                  <View style={s.flex1}>
+                    <Text style={s.continueEyebrow}>Continue Watching</Text>
+                    <Text style={s.continueTitle} numberOfLines={1}>{continueWatching.lecture.title}</Text>
+                    <Text style={s.mutedSmall}>
+                      Resume at {formatDuration(continueWatching.progress.positionSeconds)} / {formatDuration(continueWatching.progress.durationSeconds)}
+                    </Text>
+                  </View>
+                  <TouchableOpacity style={s.resumeBtn} onPress={handleResumeContinue}>
+                    <Text style={s.darkBtnText}>Resume</Text>
+                  </TouchableOpacity>
+                </View>
+                <View style={[s.track, { marginTop: 8 }]}>
+                  <View style={[s.fillBlue, { width: `${Math.round(continueRatio * 100)}%` }]} />
+                </View>
+              </View>
+            ) : null}
+
             {renderOfflineBanner()}
+
+            {remainingToDownload.length > 0 && !subscriptionLocked ? (
+              <TouchableOpacity
+                style={[s.batchBtn, (!isOnline || queueingBatch) && s.dim]}
+                disabled={!isOnline || queueingBatch}
+                onPress={() => { void handleDownloadRemaining(); }}
+              >
+                {queueingBatch ? (
+                  <ActivityIndicator size="small" color="#E2E8F0" />
+                ) : (
+                  <Text style={s.secBtnText}>
+                    Download Remaining (Wi-Fi) · {remainingToDownload.length}
+                  </Text>
+                )}
+              </TouchableOpacity>
+            ) : null}
+
             {licenseBanner ? (
               <View style={[s.banner, s.bannerInfo]}><Text style={s.infoBody}>{licenseBanner}</Text></View>
             ) : null}
@@ -631,6 +841,7 @@ export function CourseScreen({ onPlayLecture, onOpenSettings, onSessionConflict 
 }
 
 const s = StyleSheet.create({
+  flex1: { flex: 1 },
   safe: { flex: 1, backgroundColor: '#0F172A' },
   topBar: {
     flexDirection: 'row',
@@ -641,7 +852,10 @@ const s = StyleSheet.create({
     borderBottomWidth: 1,
     borderBottomColor: '#1E293B',
   },
+  brandRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   headerTitle: { fontSize: 22, fontWeight: '800', color: '#F8FAFC' },
+  streakPill: { paddingHorizontal: 8, paddingVertical: 3, borderRadius: 999, backgroundColor: 'rgba(56, 189, 248, 0.14)', borderWidth: 1, borderColor: 'rgba(56, 189, 248, 0.35)' },
+  streakText: { fontSize: 11, fontWeight: '600', color: '#7DD3FC' },
   settingsBtn: { paddingHorizontal: 14, paddingVertical: 8, borderRadius: 10, backgroundColor: '#1E293B', borderWidth: 1, borderColor: '#334155' },
   dataBar: { paddingHorizontal: 16, paddingVertical: 8, backgroundColor: '#0B1220', borderBottomWidth: 1, borderBottomColor: '#1E293B', gap: 5 },
   dataBarText: { fontSize: 12, fontWeight: '600', color: '#CBD5E1' },
@@ -650,6 +864,11 @@ const s = StyleSheet.create({
   sizeMeta: { fontSize: 11, fontWeight: '700', color: '#7DD3FC' },
   list: { padding: 16, paddingBottom: 32, gap: 12 },
   headerStack: { gap: 10, marginBottom: 4 },
+  continueCard: { padding: 14, borderRadius: 14, backgroundColor: '#162032', borderWidth: 1, borderColor: 'rgba(56, 189, 248, 0.45)' },
+  continueEyebrow: { fontSize: 11, fontWeight: '700', color: '#7DD3FC', textTransform: 'uppercase', letterSpacing: 0.5 },
+  continueTitle: { marginTop: 2, fontSize: 15, fontWeight: '700', color: '#F8FAFC' },
+  resumeBtn: { paddingHorizontal: 14, paddingVertical: 9, borderRadius: 10, backgroundColor: '#38BDF8', alignSelf: 'center' },
+  batchBtn: { paddingVertical: 10, borderRadius: 10, backgroundColor: '#1E293B', borderWidth: 1, borderColor: '#475569', alignItems: 'center' },
   banner: { padding: 12, borderRadius: 12, borderWidth: 1 },
   bannerErr: { backgroundColor: 'rgba(239, 68, 68, 0.14)', borderColor: 'rgba(239, 68, 68, 0.5)' },
   bannerWarn: { backgroundColor: 'rgba(245, 158, 11, 0.14)', borderColor: 'rgba(245, 158, 11, 0.5)' },
@@ -673,6 +892,8 @@ const s = StyleSheet.create({
   mutedSmall: { fontSize: 12, color: '#94A3B8' },
   soonBadge: { paddingHorizontal: 8, paddingVertical: 3, borderRadius: 6, backgroundColor: 'rgba(148, 163, 184, 0.16)', borderWidth: 1, borderColor: '#475569' },
   soonText: { fontSize: 11, fontWeight: '700', color: '#CBD5E1' },
+  queuedBadge: { alignSelf: 'flex-start', marginTop: 8, paddingHorizontal: 8, paddingVertical: 3, borderRadius: 6, backgroundColor: 'rgba(56, 189, 248, 0.14)', borderWidth: 1, borderColor: 'rgba(56, 189, 248, 0.4)' },
+  queuedText: { fontSize: 11, fontWeight: '600', color: '#7DD3FC' },
   progressWrap: { marginTop: 10, gap: 4 },
   track: { height: 5, borderRadius: 999, backgroundColor: '#0F172A', overflow: 'hidden' },
   fillBlue: { height: '100%', backgroundColor: '#38BDF8', borderRadius: 999 },

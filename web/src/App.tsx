@@ -1,31 +1,40 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import type { Session } from '@supabase/supabase-js';
-import type { Lecture, QualityOption } from '../../shared/contracts';
-import { EducatorsPage } from './EducatorsPage';
-import { HomePage } from './HomePage';
-import { LoginPage } from './LoginPage';
+import type { BookmarkNote, Lecture, QualityOption, StudyStreakState } from '../../shared/contracts';
 import { VideoStage } from './VideoStage';
 import {
-  ApiError, QUALITY_ORDER, addDailyStreamBytes, clearUserWebData, fetchLectures, findActiveCueIndex,
+  ApiError, QUALITY_ORDER, addDailyStreamBytes, clearUserWebData, deleteBookmark,
+  exportBookmarksMarkdown, fetchLectures, findActiveCueIndex, flushWebStorage,
   formatBytes, formatDuration, formatQualityLabel, getActiveLectureId, getAllLectureProgress,
-  getDailyUsage, getWebSettings, isCellularConnection, isSupabaseConfigured, parseSrt,
-  pickDefaultQuality, saveActiveLectureId, saveLectureProgress, saveWebSettings, signLectureUrl,
+  getBookmarks, getDailyUsage, getStudyStreak, getWebSettings, isCellularConnection,
+  isSupabaseConfigured, parseSrt, pickDefaultQuality, recordStudyActivity,
+  saveActiveLectureId, saveBookmark, saveLectureProgress, saveWebSettings, signLectureUrl,
   supabase, supabaseConfigError,
   type DailyUsageState, type LectureProgress, type TranscriptCue, type WebSettings,
 } from './lib';
 
+const HomePage = lazy(() => import('./HomePage').then((m) => ({ default: m.HomePage })));
+const EducatorsPage = lazy(() => import('./EducatorsPage').then((m) => ({ default: m.EducatorsPage })));
+const LoginPage = lazy(() => import('./LoginPage').then((m) => ({ default: m.LoginPage })));
+
 type AuthGateCode = 'SUBSCRIPTION_EXPIRED' | 'SESSION_ACTIVE_ELSEWHERE' | null;
 type AppRoute = '/' | '/educators' | '/login' | '/classroom';
+type SidebarTab = 'lectures' | 'transcript' | 'notes';
 
+const ROUTE_SET = new Set<AppRoute>(['/', '/educators', '/login', '/classroom']);
 const normalizeRoute = (pathname: string): AppRoute => {
   const clean = pathname.replace(/\/+$/, '') || '/';
-  return clean === '/educators' || clean === '/login' || clean === '/classroom' ? clean : '/';
+  return ROUTE_SET.has(clean as AppRoute) ? (clean as AppRoute) : '/';
 };
 
 const BrandMark = () => (
   <span className="brand-mark" aria-hidden="true">
     <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M8 5.5v13l10-6.5L8 5.5z" /></svg>
   </span>
+);
+
+const PageLoader = () => (
+  <div className="centered-screen"><div className="loading-inline"><span className="spinner" aria-hidden="true" /><span>Loading…</span></div></div>
 );
 
 export function App() {
@@ -61,13 +70,18 @@ export function App() {
   const [transcriptError, setTranscriptError] = useState<string | null>(null);
   const [transcriptQuery, setTranscriptQuery] = useState('');
 
+  const [notes, setNotes] = useState<BookmarkNote[]>([]);
+  const [noteDraft, setNoteDraft] = useState('');
+  const [pinnedNoteTime, setPinnedNoteTime] = useState<number | null>(null);
+
   const [currentTime, setCurrentTime] = useState(0);
   const [progressMap, setProgressMap] = useState<Record<string, LectureProgress>>(getAllLectureProgress);
   const [settings, setSettings] = useState<WebSettings>(getWebSettings);
   const [dailyUsage, setDailyUsage] = useState<DailyUsageState>(getDailyUsage);
+  const [studyStreak, setStudyStreak] = useState<StudyStreakState>(getStudyStreak);
   const [budgetDraft, setBudgetDraft] = useState(() => String(getWebSettings().dailyBudgetMb));
   const [sidebarOpen, setSidebarOpen] = useState(true);
-  const [sidebarTab, setSidebarTab] = useState<'lectures' | 'transcript'>('lectures');
+  const [sidebarTab, setSidebarTab] = useState<SidebarTab>('lectures');
   const [settingsOpen, setSettingsOpen] = useState(false);
 
   const skipNextSignedInRef = useRef(false);
@@ -76,6 +90,7 @@ export function App() {
   const lastSavedAtRef = useRef(0);
   const latestProgressRef = useRef<{ lectureId: string; progress: LectureProgress } | null>(null);
   const settingsPanelRef = useRef<HTMLDivElement | null>(null);
+  const noteInputRef = useRef<HTMLTextAreaElement | null>(null);
   const captionsRetriedForUrlRef = useRef<string | null>(null);
   const activeCueElRef = useRef<HTMLButtonElement | null>(null);
   const transcriptListRef = useRef<HTMLDivElement | null>(null);
@@ -94,11 +109,8 @@ export function App() {
     else if (window.location.pathname + window.location.hash !== nextUrl) window.history.pushState({}, '', nextUrl);
     setRoute(nextRoute);
     if (nextRoute !== '/login') { setLoginError(null); setLoginNotice(null); }
-    if (hash) {
-      window.setTimeout(() => document.getElementById(hash)?.scrollIntoView({ behavior: 'smooth' }), 45);
-    } else {
-      window.scrollTo({ top: 0, behavior: 'auto' });
-    }
+    if (hash) window.setTimeout(() => document.getElementById(hash)?.scrollIntoView({ behavior: 'smooth' }), 55);
+    else window.scrollTo({ top: 0, behavior: 'auto' });
   }, []);
 
   useEffect(() => {
@@ -129,6 +141,19 @@ export function App() {
     const fallback = pickDefaultQuality(activeLecture.variants, preferredQuality);
     return activeLecture.variants.find((v) => v.quality === fallback) ?? activeLecture.variants[0] ?? null;
   }, [activeLecture, preferredQuality, progressMap, selectedQualityState]);
+
+  const continueWatching = useMemo(() => {
+    let best: { lecture: Lecture; progress: LectureProgress; ratio: number } | null = null;
+    for (const lecture of playableLectures) {
+      const p = progressMap[lecture.id];
+      if (!p || p.positionSeconds <= 5) continue;
+      const dur = p.durationSeconds > 0 ? p.durationSeconds : lecture.durationSeconds;
+      const ratio = dur > 0 ? p.positionSeconds / dur : 0;
+      if (ratio >= 0.95) continue;
+      if (!best || p.updatedAt > best.progress.updatedAt) best = { lecture, progress: p, ratio };
+    }
+    return best;
+  }, [playableLectures, progressMap]);
 
   const activeIdx = activeLecture ? playableLectures.findIndex((l) => l.id === activeLecture.id) : -1;
   const prevLecture = activeIdx > 0 ? playableLectures[activeIdx - 1] : null;
@@ -175,9 +200,11 @@ export function App() {
 
   const flushLatestProgress = useCallback(() => {
     const pending = latestProgressRef.current;
-    if (!pending) return;
-    persistProgressNow(pending.lectureId, pending.progress);
-    lastSavedAtRef.current = Date.now();
+    if (pending) {
+      persistProgressNow(pending.lectureId, pending.progress);
+      lastSavedAtRef.current = Date.now();
+    }
+    flushWebStorage();
   }, [persistProgressNow]);
 
   const applyApiGateError = useCallback((err: unknown): boolean => {
@@ -240,7 +267,7 @@ export function App() {
   }, [clearStreamState, loadCourseCatalog]);
 
   useEffect(() => {
-    if (!activeLecture) { setSelectedQualityState(null); clearStreamState(); return; }
+    if (!activeLecture) { setSelectedQualityState(null); setNotes([]); clearStreamState(); return; }
     saveActiveLectureId(activeLecture.id);
     const saved = progressMap[activeLecture.id];
     const chosen = saved && activeLecture.variants.some((v) => v.quality === saved.lastQuality)
@@ -251,6 +278,9 @@ export function App() {
     setTranscriptQuery('');
     setTranscriptError(null);
     setCues([]);
+    setNotes(getBookmarks(activeLecture.id));
+    setNoteDraft('');
+    setPinnedNoteTime(null);
     captionsRetriedForUrlRef.current = null;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeLecture?.id]);
@@ -407,6 +437,8 @@ export function App() {
     setProgressMap({});
     setSettings(reset);
     setDailyUsage(getDailyUsage());
+    setStudyStreak(getStudyStreak());
+    setNotes([]);
     setBudgetDraft(String(reset.dailyBudgetMb));
     setActiveLectureId(null);
     setSelectedQualityState(null);
@@ -470,6 +502,37 @@ export function App() {
     setDailyUsage(addDailyStreamBytes(deltaBytes));
   }, []);
 
+  const handlePlaybackStarted = useCallback(() => {
+    setStudyStreak(recordStudyActivity());
+  }, []);
+
+  const handleQuickBookmark = useCallback((seconds: number) => {
+    setSidebarOpen(true);
+    setSidebarTab('notes');
+    setPinnedNoteTime(seconds);
+    window.setTimeout(() => noteInputRef.current?.focus(), 40);
+  }, []);
+
+  const handleSaveNote = (e?: FormEvent) => {
+    e?.preventDefault();
+    if (!activeLecture || !noteDraft.trim()) return;
+    setNotes(saveBookmark(activeLecture.id, pinnedNoteTime ?? currentTime, noteDraft));
+    setNoteDraft('');
+    setPinnedNoteTime(null);
+  };
+
+  const handleExportNotes = () => {
+    if (!activeLecture || notes.length === 0) return;
+    const md = exportBookmarksMarkdown(activeLecture.title, notes);
+    const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${activeLecture.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'lecture'}-notes.md`;
+    a.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
   const refreshActiveStream = useCallback(async () => {
     if (!accessToken || !activeLecture || !activeVariant || isSubscriptionBlocked) return false;
     return requestSignedStream(activeLecture, activeVariant.quality, accessToken, settings.demoUrlTtlSeconds);
@@ -481,36 +544,35 @@ export function App() {
 
   const handleRegisterSeek = useCallback((fn: ((seconds: number) => void) | null) => { seekFnRef.current = fn; }, []);
 
-  // Public routes
+  // Lazy public routes
   if (route === '/') {
-    return <HomePage brandMark={<BrandMark />} isSignedIn={Boolean(session)} onNavigate={navigate} />;
+    return <Suspense fallback={<PageLoader />}><HomePage brandMark={<BrandMark />} isSignedIn={Boolean(session)} onNavigate={navigate} /></Suspense>;
   }
   if (route === '/educators') {
-    return <EducatorsPage brandMark={<BrandMark />} isSignedIn={Boolean(session)} onNavigate={navigate} />;
+    return <Suspense fallback={<PageLoader />}><EducatorsPage brandMark={<BrandMark />} isSignedIn={Boolean(session)} onNavigate={navigate} /></Suspense>;
   }
-
-  if (!authReady) {
-    return <div className="centered-screen"><div className="loading-inline"><span className="spinner" aria-hidden="true" /><span>Loading RadiantLearn…</span></div></div>;
-  }
+  if (!authReady) return <PageLoader />;
 
   if (!isSupabaseConfigured || !session || route === '/login') {
     return (
-      <LoginPage
-        brandMark={<BrandMark />}
-        mode={authMode}
-        emailInput={emailInput}
-        passwordInput={passwordInput}
-        loginBusy={loginBusy}
-        loginError={loginError}
-        loginNotice={loginNotice}
-        isSupabaseConfigured={isSupabaseConfigured}
-        supabaseConfigError={supabaseConfigError}
-        onModeChange={(m) => { setAuthMode(m); setLoginError(null); setLoginNotice(null); }}
-        onEmailChange={setEmailInput}
-        onPasswordChange={setPasswordInput}
-        onSubmit={handleAuthSubmit}
-        onNavigate={navigate}
-      />
+      <Suspense fallback={<PageLoader />}>
+        <LoginPage
+          brandMark={<BrandMark />}
+          mode={authMode}
+          emailInput={emailInput}
+          passwordInput={passwordInput}
+          loginBusy={loginBusy}
+          loginError={loginError}
+          loginNotice={loginNotice}
+          isSupabaseConfigured={isSupabaseConfigured}
+          supabaseConfigError={supabaseConfigError}
+          onModeChange={(m) => { setAuthMode(m); setLoginError(null); setLoginNotice(null); }}
+          onEmailChange={setEmailInput}
+          onPasswordChange={setPasswordInput}
+          onSubmit={handleAuthSubmit}
+          onNavigate={navigate}
+        />
+      </Suspense>
     );
   }
 
@@ -518,6 +580,7 @@ export function App() {
   const budgetBytes = settings.dailyBudgetMb * 1024 * 1024;
   const dailyRatio = budgetBytes > 0 ? Math.min(1, dailyUsage.usedBytes / budgetBytes) : 0;
   const dailyExceeded = dailyUsage.usedBytes > budgetBytes;
+  const noteTargetSec = pinnedNoteTime ?? currentTime;
 
   return (
     <div className="app-shell">
@@ -530,6 +593,12 @@ export function App() {
         </div>
 
         <div className="header-right">
+          {studyStreak.currentStreak >= 1 && (
+            <span className="streak-pill tabular-nums hide-sm" title={`Longest streak: ${studyStreak.longestStreak} days`}>
+              {studyStreak.currentStreak}-day streak
+            </span>
+          )}
+
           <button type="button" className={`btn btn--ghost${sidebarOpen ? ' btn--ghost-active' : ''}`} onClick={() => setSidebarOpen((o) => !o)} title={sidebarOpen ? 'Collapse sidebar' : 'Show sidebar'}>
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2" /><path d="M15 3v18" /></svg>
             <span className="hide-xs">{sidebarOpen ? 'Hide panel' : 'Panel'}</span>
@@ -660,7 +729,8 @@ export function App() {
                 expiresAt={mediaExpiresAt} demoTtlActive={settings.demoUrlTtlSeconds !== null}
                 onSelectQuality={handleSelectQuality} onToggleAudioOnly={handleToggleAudioOnly}
                 onToggleCaptions={() => setCaptionsEnabled((on) => !on)} onTimeUpdate={handleTimeUpdate}
-                onStreamBytes={handleStreamBytes} onRetryUrl={refreshActiveStream} onRegisterSeek={handleRegisterSeek}
+                onStreamBytes={handleStreamBytes} onPlaybackStarted={handlePlaybackStarted}
+                onQuickBookmark={handleQuickBookmark} onRetryUrl={refreshActiveStream} onRegisterSeek={handleRegisterSeek}
               />
 
               <section className="lecture-details">
@@ -686,6 +756,7 @@ export function App() {
                   <span><kbd>M</kbd> Mute</span>
                   <span><kbd>F</kbd> Fullscreen</span>
                   {activeLecture.hasCaptions && <span><kbd>C</kbd> Captions</span>}
+                  <span><kbd>B</kbd> Note</span>
                 </div>
               </section>
             </>
@@ -699,17 +770,43 @@ export function App() {
 
         {sidebarOpen && (
           <aside className="sidebar" aria-label="Course sidebar">
-            <div className="sidebar-tabs" role="tablist">
+            <div className="sidebar-tabs sidebar-tabs--3" role="tablist">
               <button type="button" role="tab" aria-selected={sidebarTab === 'lectures'} className={`sidebar-tab${sidebarTab === 'lectures' ? ' sidebar-tab--active' : ''}`} onClick={() => setSidebarTab('lectures')}>
                 Lectures <span className="tab-count tabular-nums">{lectures.length}</span>
               </button>
               <button type="button" role="tab" aria-selected={sidebarTab === 'transcript'} className={`sidebar-tab${sidebarTab === 'transcript' ? ' sidebar-tab--active' : ''}`} onClick={() => setSidebarTab('transcript')}>
                 Transcript {cues.length > 0 && <span className="tab-count tabular-nums">{cues.length}</span>}
               </button>
+              <button type="button" role="tab" aria-selected={sidebarTab === 'notes'} className={`sidebar-tab${sidebarTab === 'notes' ? ' sidebar-tab--active' : ''}`} onClick={() => setSidebarTab('notes')}>
+                Notes {notes.length > 0 && <span className="tab-count tabular-nums">{notes.length}</span>}
+              </button>
             </div>
 
             {sidebarTab === 'lectures' ? (
               <div className="sidebar-body" role="tabpanel">
+                {continueWatching && (
+                  <div className="continue-card">
+                    <div className="continue-head">
+                      <span className="continue-label">Continue Watching</span>
+                      <span className="continue-time tabular-nums">{formatDuration(continueWatching.progress.positionSeconds)}</span>
+                    </div>
+                    <p className="continue-title">{continueWatching.lecture.title}</p>
+                    <div className="progress-track" aria-hidden="true">
+                      <div className="progress-fill" style={{ width: `${continueWatching.ratio * 100}%` }} />
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn--primary btn--sm continue-btn"
+                      onClick={() => {
+                        if (activeLecture?.id === continueWatching.lecture.id) seekFnRef.current?.(continueWatching.progress.positionSeconds);
+                        else handleSelectLecture(continueWatching.lecture);
+                      }}
+                    >
+                      Resume
+                    </button>
+                  </div>
+                )}
+
                 {lectures.length === 0 ? <div className="sidebar-empty"><p>No lectures available.</p></div> : (
                   <ul className="lecture-list">
                     {lectures.map((lecture, idx) => {
@@ -769,7 +866,7 @@ export function App() {
                   </ul>
                 )}
               </div>
-            ) : (
+            ) : sidebarTab === 'transcript' ? (
               <div className="sidebar-body sidebar-body--transcript" role="tabpanel">
                 {!activeLecture?.hasCaptions ? (
                   <div className="sidebar-empty"><p>No transcript available for this lecture.</p></div>
@@ -802,6 +899,57 @@ export function App() {
                       </div>
                     )}
                   </>
+                )}
+              </div>
+            ) : (
+              <div className="sidebar-body sidebar-body--transcript" role="tabpanel">
+                <form className="notes-composer" onSubmit={handleSaveNote}>
+                  <div className="notes-composer-head">
+                    <span className="pill pill--accent tabular-nums">At {formatDuration(noteTargetSec)}</span>
+                    {pinnedNoteTime !== null && (
+                      <button type="button" className="notes-link-btn" onClick={() => setPinnedNoteTime(null)}>Use current time</button>
+                    )}
+                    {notes.length > 0 && (
+                      <button type="button" className="notes-link-btn notes-export-btn" onClick={handleExportNotes}>Export .md</button>
+                    )}
+                  </div>
+                  <textarea
+                    ref={noteInputRef}
+                    rows={2}
+                    className="input input--sm notes-textarea"
+                    placeholder="Write a note at this timestamp… (Enter to save)"
+                    value={noteDraft}
+                    onChange={(e) => setNoteDraft(e.target.value)}
+                    onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); handleSaveNote(); } }}
+                    disabled={!activeLecture}
+                  />
+                  <button type="submit" className="btn btn--primary btn--sm" disabled={!activeLecture || !noteDraft.trim()}>
+                    Save note
+                  </button>
+                </form>
+
+                {notes.length === 0 ? (
+                  <div className="sidebar-empty"><p>No notes yet for this lecture. Press B during playback to pin one.</p></div>
+                ) : (
+                  <div className="transcript-list">
+                    {notes.map((note) => (
+                      <div key={note.id} className="note-item">
+                        <button type="button" className="note-jump" onClick={() => seekFnRef.current?.(note.timestampSeconds)}>
+                          <span className="cue-time tabular-nums">{formatDuration(note.timestampSeconds)}</span>
+                          <span className="cue-text">{note.text}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="note-del"
+                          onClick={() => activeLecture && setNotes(deleteBookmark(activeLecture.id, note.id))}
+                          aria-label="Delete note"
+                          title="Delete note"
+                        >
+                          ×
+                        </button>
+                      </div>
+                    ))}
+                  </div>
                 )}
               </div>
             )}

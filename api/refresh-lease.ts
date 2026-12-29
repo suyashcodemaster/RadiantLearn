@@ -1,7 +1,7 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import type { RefreshLeaseRequest, RefreshLeaseResponse } from '../shared/contracts';
 import { signLease } from './_lib/lease';
-import { handleCors, parseBody, requireAuth, sendJson } from './_lib/supabase';
+import { handleCors, parseBody, requireAuth, sendError, sendJson } from './_lib/supabase';
 
 const DEFAULT_LEASE_MINUTES = 14400; // 10 days
 
@@ -9,7 +9,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
   if (handleCors(req, res)) return;
   if (req.method !== 'POST') {
     res.setHeader('Allow', 'POST, OPTIONS');
-    sendJson(res, 405, { error: 'Method Not Allowed', code: 'METHOD_NOT_ALLOWED' });
+    sendError(res, 'METHOD_NOT_ALLOWED');
     return;
   }
 
@@ -19,7 +19,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
 
     const body = parseBody(req) as Partial<RefreshLeaseRequest> | null;
     if (!body) {
-      sendJson(res, 400, { error: 'Invalid JSON request body', code: 'INVALID_BODY' });
+      sendError(res, 'INVALID_BODY');
       return;
     }
 
@@ -35,6 +35,6 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     sendJson(res, 200, response);
   } catch (err) {
     console.error('Unhandled error in /api/refresh-lease:', err);
-    sendJson(res, 500, { error: 'Internal Server Error', code: 'INTERNAL_ERROR' });
+    sendError(res, 'INTERNAL_ERROR');
   }
 }

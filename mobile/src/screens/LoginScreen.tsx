@@ -105,7 +105,7 @@ export function LoginScreen({ onLoggedIn }: LoginScreenProps): React.JSX.Element
       <KeyboardAvoidingView style={s.container} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
         <View style={s.brand}>
           <Text style={s.brandTitle}>RadiantLearn</Text>
-          <Text style={s.brandSub}>Harvard CS50x — offline-first mobile classroom</Text>
+          <Text style={s.brandSub}>Your courses, built for every connection.</Text>
         </View>
 
         <View style={s.card}>
@@ -126,8 +126,8 @@ export function LoginScreen({ onLoggedIn }: LoginScreenProps): React.JSX.Element
 
           <Text style={s.cardHint}>
             {mode === 'signin'
-              ? 'Sign in to access CS50x lectures and sync offline downloads on this device.'
-              : 'Create your CS50x student account to stream lectures and track your progress.'}
+              ? 'Sign in to access your courses and sync offline downloads on this device.'
+              : 'Create your student account to stream lectures and track your progress.'}
           </Text>
 
           {infoMessage ? (

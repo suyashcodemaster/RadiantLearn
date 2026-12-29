@@ -1,5 +1,8 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
-import type { Lecture, LectureVariant, QualityOption, RefreshLeaseRequest, RefreshLeaseResponse, SignUrlRequest, SignUrlResponse } from '../../shared/contracts';
+import type {
+  BookmarkNote, Lecture, LectureVariant, QualityOption,
+  RefreshLeaseRequest, RefreshLeaseResponse, SignUrlRequest, SignUrlResponse, StudyStreakState,
+} from '../../shared/contracts';
 
 const SUPABASE_URL = (import.meta.env.VITE_SUPABASE_URL ?? '').trim();
 const SUPABASE_ANON_KEY = (import.meta.env.VITE_SUPABASE_ANON_KEY ?? '').trim();
@@ -20,13 +23,18 @@ const DEVICE_ID_KEY = `${STORAGE_PREFIX}device_id`;
 const SETTINGS_KEY = `${STORAGE_PREFIX}settings`;
 const ACTIVE_LECTURE_KEY = `${STORAGE_PREFIX}active_lecture`;
 const DAILY_USAGE_KEY = `${STORAGE_PREFIX}daily_usage`;
+const STREAK_KEY = `${STORAGE_PREFIX}streak`;
 const PROGRESS_PREFIX = `${STORAGE_PREFIX}progress_`;
+const NOTES_PREFIX = `${STORAGE_PREFIX}notes_`;
+const REQUEST_TIMEOUT_MS = 15_000;
+const TRANSIENT_STATUSES = new Set([502, 503, 504]);
 
 export const QUALITY_ORDER: readonly QualityOption[] = ['audio', '360p', '480p', '720p', '1080p'];
-const QUALITY_RANK: Record<QualityOption, number> = { audio: 0, '360p': 1, '480p': 2, '720p': 3, '1080p': 4 };
+const QUALITY_RANK_MAP = new Map<QualityOption, number>([['audio', 0], ['360p', 1], ['480p', 2], ['720p', 3], ['1080p', 4]]);
 export const PLAYBACK_RATES: readonly number[] = [0.5, 0.75, 1, 1.25, 1.5, 2];
 
 export const formatQualityLabel = (q: QualityOption): string => (q === 'audio' ? 'Audio-Only' : q);
+const rankOf = (q: QualityOption): number => QUALITY_RANK_MAP.get(q) ?? 0;
 
 export class ApiError extends Error {
   constructor(
@@ -57,10 +65,7 @@ export interface WebSettings {
   demoUrlTtlSeconds: number | null;
   demoSubscriptionExpired: boolean;
 }
-export interface DailyUsageState {
-  dateKey: string;
-  usedBytes: number;
-}
+export interface DailyUsageState { dateKey: string; usedBytes: number }
 
 const DEFAULT_WEB_SETTINGS: WebSettings = {
   defaultWifiQuality: '720p',
@@ -73,57 +78,93 @@ const DEFAULT_WEB_SETTINGS: WebSettings = {
 
 interface NetworkInformationLike { effectiveType?: string; type?: string; saveData?: boolean }
 
-const readStorage = (key: string): string | null => { try { return window.localStorage.getItem(key); } catch { return null; } };
-const writeStorage = (key: string, value: string): void => { try { window.localStorage.setItem(key, value); } catch { /* ignore */ } };
-const removeStorage = (key: string): void => { try { window.localStorage.removeItem(key); } catch { /* ignore */ } };
+// In-memory localStorage cache with debounced coalesced writes
+const memCache = new Map<string, string | null>();
+const pendingWrites = new Map<string, string>();
+let flushTimer: number | null = null;
+let lecturesEtagCache: { key: string; etag: string; data: LecturesResponse } | null = null;
 
-const todayKey = (): string => {
+function readStorage(key: string): string | null {
+  if (pendingWrites.has(key)) return pendingWrites.get(key) ?? null;
+  if (memCache.has(key)) return memCache.get(key) ?? null;
+  try {
+    const val = window.localStorage.getItem(key);
+    memCache.set(key, val);
+    return val;
+  } catch { return null; }
+}
+
+function writeImmediate(key: string, value: string): void {
+  pendingWrites.delete(key);
+  memCache.set(key, value);
+  try { window.localStorage.setItem(key, value); } catch { /* ignore */ }
+}
+
+export function flushWebStorage(): void {
+  if (flushTimer !== null) { window.clearTimeout(flushTimer); flushTimer = null; }
+  if (pendingWrites.size === 0) return;
+  try {
+    pendingWrites.forEach((value, key) => window.localStorage.setItem(key, value));
+  } catch { /* ignore */ }
+  pendingWrites.clear();
+}
+
+function writeDebounced(key: string, value: string): void {
+  memCache.set(key, value);
+  pendingWrites.set(key, value);
+  if (flushTimer === null) {
+    flushTimer = window.setTimeout(flushWebStorage, 200);
+  }
+}
+
+function removeStorage(key: string): void {
+  pendingWrites.delete(key);
+  memCache.set(key, null);
+  try { window.localStorage.removeItem(key); } catch { /* ignore */ }
+}
+
+const dateKeyFor = (d: Date): string =>
+  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+const todayKey = (): string => dateKeyFor(new Date());
+const yesterdayKey = (): string => {
   const d = new Date();
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  d.setDate(d.getDate() - 1);
+  return dateKeyFor(d);
 };
+
+function makeId(prefix: string): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return `${prefix}-${crypto.randomUUID()}`;
+  const bytes = new Uint8Array(12);
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') crypto.getRandomValues(bytes);
+  else for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+  return `${prefix}-${Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')}`;
+}
 
 export function getOrCreateDeviceId(): string {
   const existing = readStorage(DEVICE_ID_KEY)?.trim();
   if (existing) return existing;
-  let id: string;
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    id = crypto.randomUUID();
-  } else {
-    const bytes = new Uint8Array(16);
-    if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') crypto.getRandomValues(bytes);
-    else for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
-    id = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
-  }
-  const created = `web-${id}`;
-  writeStorage(DEVICE_ID_KEY, created);
+  const created = makeId('web');
+  writeImmediate(DEVICE_ID_KEY, created);
   return created;
 }
 
-async function requestApi<T>(
-  path: string,
-  accessToken: string,
-  opts: { method: 'GET' | 'POST'; body?: unknown; claimSession?: boolean; signal?: AbortSignal }
-): Promise<T> {
-  const headers: Record<string, string> = {
-    Authorization: `Bearer ${accessToken}`,
-    'x-device-id': getOrCreateDeviceId(),
-  };
-  if (opts.claimSession) headers['x-claim-session'] = 'true';
-  if (opts.body !== undefined) headers['Content-Type'] = 'application/json';
-
-  let response: Response;
-  try {
-    response = await fetch(path, {
-      method: opts.method,
-      headers,
-      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
-      signal: opts.signal,
-    });
-  } catch (err) {
-    if (err instanceof DOMException && err.name === 'AbortError') throw err;
-    throw new ApiError(0, 'NETWORK_ERROR', 'Unable to reach RadiantLearn. Check your connection.');
+function createTimeoutController(external?: AbortSignal): { controller: AbortController; timedOut: () => boolean; cleanup: () => void } {
+  const controller = new AbortController();
+  let didTimeout = false;
+  const timer = window.setTimeout(() => { didTimeout = true; controller.abort(); }, REQUEST_TIMEOUT_MS);
+  const onAbort = () => controller.abort();
+  if (external) {
+    if (external.aborted) controller.abort();
+    else external.addEventListener('abort', onAbort, { once: true });
   }
+  return {
+    controller,
+    timedOut: () => didTimeout,
+    cleanup: () => { window.clearTimeout(timer); external?.removeEventListener('abort', onAbort); },
+  };
+}
 
+async function parseErrorResponse(response: Response): Promise<ApiError> {
   let parsed: Record<string, unknown> | null = null;
   if ((response.headers.get('content-type') ?? '').includes('application/json')) {
     try {
@@ -131,25 +172,88 @@ async function requestApi<T>(
       if (typeof json === 'object' && json !== null && !Array.isArray(json)) parsed = json as Record<string, unknown>;
     } catch { parsed = null; }
   }
-
-  if (!response.ok) {
-    const code = typeof parsed?.code === 'string' && parsed.code ? parsed.code : `HTTP_${response.status}`;
-    const serverTime = typeof parsed?.serverTime === 'string' ? parsed.serverTime : undefined;
-    const message = typeof parsed?.error === 'string' && parsed.error ? parsed.error : `Request failed with status ${response.status}`;
-    throw new ApiError(response.status, code, message, serverTime);
-  }
-  if (!parsed) throw new ApiError(response.status, 'INVALID_RESPONSE', 'Unexpected server response.');
-  return parsed as unknown as T;
+  const code = typeof parsed?.code === 'string' && parsed.code ? parsed.code : `HTTP_${response.status}`;
+  const serverTime = typeof parsed?.serverTime === 'string' ? parsed.serverTime : undefined;
+  const message = typeof parsed?.error === 'string' && parsed.error ? parsed.error : `Request failed with status ${response.status}`;
+  return new ApiError(response.status, code, message, serverTime);
 }
 
-export const fetchLectures = (token: string, claimSession = false, signal?: AbortSignal) =>
-  requestApi<LecturesResponse>('/api/lectures', token, { method: 'GET', claimSession, signal });
+async function requestApi<T>(
+  path: string,
+  accessToken: string,
+  opts: { method: 'GET' | 'POST'; body?: unknown; claimSession?: boolean; signal?: AbortSignal; etag?: string }
+): Promise<{ status: number; headers: Headers; data: T | null }> {
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${accessToken}`,
+    'x-device-id': getOrCreateDeviceId(),
+  };
+  if (opts.claimSession) headers['x-claim-session'] = 'true';
+  if (opts.body !== undefined) headers['Content-Type'] = 'application/json';
+  if (opts.etag) headers['If-None-Match'] = opts.etag;
 
-export const signLectureUrl = (token: string, body: SignUrlRequest, claimSession = false, signal?: AbortSignal) =>
-  requestApi<SignUrlResponse>('/api/sign-url', token, { method: 'POST', body, claimSession, signal });
+  const { controller, timedOut, cleanup } = createTimeoutController(opts.signal);
+  try {
+    let response: Response;
+    try {
+      response = await fetch(path, {
+        method: opts.method,
+        headers,
+        body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+        signal: controller.signal,
+      });
+    } catch (err) {
+      if (timedOut()) throw new ApiError(408, 'TIMEOUT', 'Request timed out. Check your connection.');
+      if (err instanceof DOMException && err.name === 'AbortError') throw err;
+      throw new ApiError(0, 'NETWORK_ERROR', 'Unable to reach RadiantLearn. Check your connection.');
+    }
 
-export const refreshLease = (token: string, body: RefreshLeaseRequest = {}, claimSession = false, signal?: AbortSignal) =>
-  requestApi<RefreshLeaseResponse>('/api/refresh-lease', token, { method: 'POST', body, claimSession, signal });
+    if (response.status === 304) return { status: 304, headers: response.headers, data: null };
+    if (!response.ok) throw await parseErrorResponse(response);
+
+    if (!(response.headers.get('content-type') ?? '').includes('application/json')) {
+      throw new ApiError(response.status, 'INVALID_RESPONSE', 'Unexpected server response.');
+    }
+    const data = (await response.json()) as T;
+    return { status: response.status, headers: response.headers, data };
+  } finally {
+    cleanup();
+  }
+}
+
+export async function fetchLectures(token: string, claimSession = false, signal?: AbortSignal): Promise<LecturesResponse> {
+  const cacheKey = '__all__';
+  const cached = !claimSession && lecturesEtagCache?.key === cacheKey ? lecturesEtagCache : null;
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const res = await requestApi<LecturesResponse>('/api/lectures', token, {
+        method: 'GET', claimSession, signal, etag: cached?.etag,
+      });
+      if (res.status === 304 && cached) return cached.data;
+      if (!res.data) throw new ApiError(res.status, 'INVALID_RESPONSE', 'Unexpected server response.');
+      const etag = res.headers.get('etag');
+      if (etag) lecturesEtagCache = { key: cacheKey, etag, data: res.data };
+      return res.data;
+    } catch (err) {
+      const transient = err instanceof ApiError && TRANSIENT_STATUSES.has(err.status);
+      if (!transient || attempt === 1) throw err;
+      await new Promise((resolve) => window.setTimeout(resolve, 250 + Math.round(Math.random() * 200)));
+    }
+  }
+  throw new ApiError(503, 'UNAVAILABLE', 'Service temporarily unavailable.');
+}
+
+export async function signLectureUrl(token: string, body: SignUrlRequest, claimSession = false, signal?: AbortSignal): Promise<SignUrlResponse> {
+  const res = await requestApi<SignUrlResponse>('/api/sign-url', token, { method: 'POST', body, claimSession, signal });
+  if (!res.data) throw new ApiError(res.status, 'INVALID_RESPONSE', 'Unexpected server response.');
+  return res.data;
+}
+
+export async function refreshLease(token: string, body: RefreshLeaseRequest = {}, claimSession = false, signal?: AbortSignal): Promise<RefreshLeaseResponse> {
+  const res = await requestApi<RefreshLeaseResponse>('/api/refresh-lease', token, { method: 'POST', body, claimSession, signal });
+  if (!res.data) throw new ApiError(res.status, 'INVALID_RESPONSE', 'Unexpected server response.');
+  return res.data;
+}
 
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 MB';
@@ -169,7 +273,7 @@ export function formatDuration(seconds: number): string {
 }
 
 export const sortVariants = (variants: readonly LectureVariant[]): LectureVariant[] =>
-  [...variants].sort((a, b) => QUALITY_RANK[a.quality] - QUALITY_RANK[b.quality]);
+  [...variants].sort((a, b) => rankOf(a.quality) - rankOf(b.quality));
 
 export function isCellularConnection(): boolean {
   const conn = typeof navigator !== 'undefined' ? (navigator as Navigator & { connection?: NetworkInformationLike }).connection : undefined;
@@ -179,17 +283,19 @@ export function isCellularConnection(): boolean {
 
 export function pickDefaultQuality(variants: readonly LectureVariant[], preferred?: QualityOption): QualityOption | null {
   if (variants.length === 0) return null;
+  const byQuality = new Map(variants.map((v) => [v.quality, v]));
   const target: QualityOption = preferred ?? (isCellularConnection() ? '480p' : '720p');
-  if (variants.some((v) => v.quality === target)) return target;
+  if (byQuality.has(target)) return target;
 
-  const video = variants.filter((v) => v.quality !== 'audio');
+  const video = sortVariants(variants.filter((v) => v.quality !== 'audio'));
   if (video.length === 0) return variants[0].quality;
-  if (target === 'audio') return sortVariants(video)[0].quality;
-  const rank = QUALITY_RANK[target];
+  if (target === 'audio') return video[0].quality;
+
+  const targetRank = rankOf(target);
   return video.reduce((best, cur) => {
-    const curDiff = Math.abs(QUALITY_RANK[cur.quality] - rank);
-    const bestDiff = Math.abs(QUALITY_RANK[best.quality] - rank);
-    return curDiff < bestDiff || (curDiff === bestDiff && QUALITY_RANK[cur.quality] < QUALITY_RANK[best.quality]) ? cur : best;
+    const curDiff = Math.abs(rankOf(cur.quality) - targetRank);
+    const bestDiff = Math.abs(rankOf(best.quality) - targetRank);
+    return curDiff < bestDiff || (curDiff === bestDiff && rankOf(cur.quality) < rankOf(best.quality)) ? cur : best;
   }).quality;
 }
 
@@ -219,6 +325,7 @@ export function parseSrt(raw: string): TranscriptCue[] {
   return cues;
 }
 
+// O(log n) binary search for active transcript cue
 export function findActiveCueIndex(cues: readonly TranscriptCue[], currentTime: number): number {
   if (cues.length === 0 || !Number.isFinite(currentTime)) return -1;
   let lo = 0, hi = cues.length - 1, candidate = -1;
@@ -229,7 +336,7 @@ export function findActiveCueIndex(cues: readonly TranscriptCue[], currentTime: 
   return candidate !== -1 && currentTime <= cues[candidate].end + 0.15 ? candidate : -1;
 }
 
-const isQualityOption = (v: unknown): v is QualityOption => typeof v === 'string' && (QUALITY_ORDER as readonly string[]).includes(v);
+const isQualityOption = (v: unknown): v is QualityOption => typeof v === 'string' && QUALITY_RANK_MAP.has(v as QualityOption);
 
 function parseProgress(raw: string | null): LectureProgress | null {
   if (!raw) return null;
@@ -252,7 +359,7 @@ function parseProgress(raw: string | null): LectureProgress | null {
 }
 
 export const saveLectureProgress = (id: string, progress: LectureProgress): void =>
-  writeStorage(`${PROGRESS_PREFIX}${id}`, JSON.stringify(progress));
+  writeDebounced(`${PROGRESS_PREFIX}${id}`, JSON.stringify(progress));
 
 export function getAllLectureProgress(): Record<string, LectureProgress> {
   const map: Record<string, LectureProgress> = {};
@@ -260,7 +367,7 @@ export function getAllLectureProgress(): Record<string, LectureProgress> {
     for (let i = 0; i < window.localStorage.length; i += 1) {
       const key = window.localStorage.key(i);
       if (!key?.startsWith(PROGRESS_PREFIX)) continue;
-      const item = parseProgress(window.localStorage.getItem(key));
+      const item = parseProgress(readStorage(key));
       if (item) map[key.slice(PROGRESS_PREFIX.length)] = item;
     }
   } catch { return {}; }
@@ -285,9 +392,9 @@ export function getWebSettings(): WebSettings {
   } catch { return { ...DEFAULT_WEB_SETTINGS }; }
 }
 
-export const saveWebSettings = (s: WebSettings): void => writeStorage(SETTINGS_KEY, JSON.stringify(s));
+export const saveWebSettings = (s: WebSettings): void => writeImmediate(SETTINGS_KEY, JSON.stringify(s));
 export const getActiveLectureId = (): string | null => readStorage(ACTIVE_LECTURE_KEY);
-export const saveActiveLectureId = (id: string | null): void => id ? writeStorage(ACTIVE_LECTURE_KEY, id) : removeStorage(ACTIVE_LECTURE_KEY);
+export const saveActiveLectureId = (id: string | null): void => id ? writeImmediate(ACTIVE_LECTURE_KEY, id) : removeStorage(ACTIVE_LECTURE_KEY);
 
 export function getDailyUsage(): DailyUsageState {
   const today = todayKey();
@@ -306,11 +413,96 @@ export function addDailyStreamBytes(bytes: number): DailyUsageState {
   const current = getDailyUsage();
   if (!Number.isFinite(bytes) || bytes <= 0) return current;
   const next: DailyUsageState = { dateKey: current.dateKey, usedBytes: Math.round(current.usedBytes + bytes) };
-  writeStorage(DAILY_USAGE_KEY, JSON.stringify(next));
+  writeDebounced(DAILY_USAGE_KEY, JSON.stringify(next));
+  return next;
+}
+
+// Bookmarks & personal notes (sorted binary insertion by timestampSeconds)
+export function getBookmarks(lectureId: string): BookmarkNote[] {
+  const raw = readStorage(`${NOTES_PREFIX}${lectureId}`);
+  if (!raw) return [];
+  try {
+    const arr = JSON.parse(raw) as unknown;
+    if (!Array.isArray(arr)) return [];
+    return arr
+      .filter((item): item is BookmarkNote =>
+        typeof item === 'object' && item !== null &&
+        typeof (item as BookmarkNote).id === 'string' &&
+        typeof (item as BookmarkNote).lectureId === 'string' &&
+        typeof (item as BookmarkNote).timestampSeconds === 'number' &&
+        typeof (item as BookmarkNote).text === 'string' &&
+        typeof (item as BookmarkNote).createdAt === 'string'
+      )
+      .sort((a, b) => a.timestampSeconds - b.timestampSeconds);
+  } catch { return []; }
+}
+
+export function saveBookmark(lectureId: string, timestampSeconds: number, text: string): BookmarkNote[] {
+  const clean = text.trim();
+  if (!clean) return getBookmarks(lectureId);
+  const existing = [...getBookmarks(lectureId)];
+  const note: BookmarkNote = {
+    id: makeId('note'),
+    lectureId,
+    timestampSeconds: Math.max(0, Math.round(timestampSeconds)),
+    text: clean,
+    createdAt: new Date().toISOString(),
+  };
+  let lo = 0, hi = existing.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (existing[mid].timestampSeconds <= note.timestampSeconds) lo = mid + 1;
+    else hi = mid;
+  }
+  existing.splice(lo, 0, note);
+  writeImmediate(`${NOTES_PREFIX}${lectureId}`, JSON.stringify(existing));
+  return existing;
+}
+
+export function deleteBookmark(lectureId: string, id: string): BookmarkNote[] {
+  const next = getBookmarks(lectureId).filter((n) => n.id !== id);
+  writeImmediate(`${NOTES_PREFIX}${lectureId}`, JSON.stringify(next));
+  return next;
+}
+
+export function exportBookmarksMarkdown(lectureTitle: string, notes: readonly BookmarkNote[]): string {
+  const lines = notes.map((n) => `- **\`${formatDuration(n.timestampSeconds)}\`** — ${n.text.replace(/\n/g, '\n  ')}`);
+  return `# ${lectureTitle} — Notes\n\n${lines.join('\n')}\n`;
+}
+
+// Quiet daily study streak (idempotent per day)
+export function getStudyStreak(): StudyStreakState {
+  const raw = readStorage(STREAK_KEY);
+  if (!raw) return { currentStreak: 0, longestStreak: 0, lastStudyDateKey: null };
+  try {
+    const p = JSON.parse(raw) as Partial<StudyStreakState>;
+    return {
+      currentStreak: typeof p.currentStreak === 'number' && p.currentStreak >= 0 ? Math.floor(p.currentStreak) : 0,
+      longestStreak: typeof p.longestStreak === 'number' && p.longestStreak >= 0 ? Math.floor(p.longestStreak) : 0,
+      lastStudyDateKey: typeof p.lastStudyDateKey === 'string' ? p.lastStudyDateKey : null,
+    };
+  } catch { return { currentStreak: 0, longestStreak: 0, lastStudyDateKey: null }; }
+}
+
+export function recordStudyActivity(): StudyStreakState {
+  const today = todayKey();
+  const prev = getStudyStreak();
+  if (prev.lastStudyDateKey === today) return prev;
+  const nextCurrent = prev.lastStudyDateKey === yesterdayKey() ? prev.currentStreak + 1 : 1;
+  const next: StudyStreakState = {
+    currentStreak: nextCurrent,
+    longestStreak: Math.max(prev.longestStreak, nextCurrent),
+    lastStudyDateKey: today,
+  };
+  writeImmediate(STREAK_KEY, JSON.stringify(next));
   return next;
 }
 
 export function clearUserWebData(): void {
+  if (flushTimer !== null) { window.clearTimeout(flushTimer); flushTimer = null; }
+  pendingWrites.clear();
+  memCache.clear();
+  lecturesEtagCache = null;
   try {
     const keys: string[] = [];
     for (let i = 0; i < window.localStorage.length; i += 1) {

@@ -1,5 +1,5 @@
 import { useRef, type ReactNode } from 'react';
-import { PublicFooter, PublicNav, useScrollReveal } from './HomePage';
+import { PublicFooter, PublicNav, useScrollReveal } from './SiteChrome';
 
 const SPECS = [
   { value: '480p / 720p', label: 'Cellular / Wi-Fi defaults', detail: 'Customizable per student network' },
@@ -31,7 +31,7 @@ const FEATURES = [
   },
   {
     title: 'Audio-Only & MB/GB Transparency',
-    body: 'Students see exact MB/GB costs before every stream or download, toggle a live daily streaming data bar, and get non-blocking budget alerts.',
+    body: 'Students see exact MB/GB costs before every stream or download, toggle a live daily streaming data bar, and get non-blocking budget alerts for their customizable daily data budget.',
     icon: <path d="M9 18V5l12-2v13M9 18a3 3 0 1 1-6 0 3 3 0 0 1 6 0Zm12-2a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z" />,
   },
   {
@@ -43,14 +43,14 @@ const FEATURES = [
 
 const STEPS = [
   { num: '01', title: 'Supabase Auth & Session Claim', body: 'Clients authenticate with a JWT and device ID. Backend routes verify subscription status and expiry, then enforce a single active device (claimable via x-claim-session: true).' },
-  { num: '02', title: 'Vercel + Short-Lived R2 Signing', body: 'Serverless functions presign private Cloudflare R2 media and .srt caption URLs (300s default TTL) without ever exposing raw bucket keys to the browser or phone.' },
+  { num: '02', title: 'Vercel + Short-Lived R2 Signing', body: 'Serverless functions presign private Cloudflare R2 media and .srt caption URLs (300s default TTL) with ETag/TtlCache support and zero raw bucket keys exposed.' },
   { num: '03', title: 'Adaptive Playback & Offline Lease', body: 'Players respect network defaults, silently recover from 401/403 expiry, rewind 5s after breaks, and store HMAC-SHA256 10-day offline leases on native devices.' },
 ] as const;
 
 const MATRIX = [
   { feature: 'Streaming & quality picker', android: 'All 5 qualities + exact MB/GB', ios: 'All 5 qualities + exact MB/GB', web: 'All 5 qualities + exact MB/GB' },
-  { feature: 'Resumable offline downloads', android: '.part Range + Wi-Fi-only guard', ios: '.part Range (native build)', web: 'Streaming only (no disk cache)' },
-  { feature: 'Background / shortcuts', android: 'Lock-screen & Now Playing controls', ios: 'Lock-screen (native build)', web: 'Space/K, J/L, M, F, C shortcuts' },
+  { feature: 'Resumable offline downloads', android: '.part Range + FIFO queue + Wi-Fi guard', ios: '.part Range (native build)', web: 'Streaming only (no disk cache)' },
+  { feature: 'Background / study tools', android: 'Now Playing, Notes, A–B loop, Sleep timer', ios: 'Lock-screen (native build)', web: 'Notes (.md), A–B loop, Sleep timer, shortcuts' },
   { feature: 'Screen-capture protection', android: 'FLAG_SECURE blocks screenshots', ios: 'Recording blackout; no still block', web: 'Watermark only (no OS block)' },
   { feature: 'Watermark & session gate', android: '15s moving + single device', ios: '15s moving + single device', web: '15s moving + single browser' },
 ] as const;
@@ -79,14 +79,14 @@ export function EducatorsPage({
             <span className="hm-badge"><span className="hm-dot" />For Course Creators &amp; Educators</span>
             <h1 className="hm-h1">Built to protect paid courses and respect student bandwidth.</h1>
             <p className="hm-lead">
-              A focused multi-platform classroom combining private R2 signing, app-level content protection, offline leases, and honest data controls—without expensive enterprise DRM contracts.
+              A multi-course classroom platform combining private R2 signing, app-level content protection, offline leases, and customizable data controls—without enterprise DRM contracts.
             </p>
             <div className="hm-hero-actions">
               <a href={entryPath} className="btn btn--primary hm-link-btn" onClick={(e) => { e.preventDefault(); onNavigate(entryPath); }}>
                 {isSignedIn ? 'Open Classroom' : 'Try the Classroom'}
               </a>
               <a href="/" className="btn btn--surface hm-link-btn" onClick={(e) => { e.preventDefault(); onNavigate('/'); }}>
-                Back to CS50x
+                Back to Home
               </a>
             </div>
           </div>
@@ -140,7 +140,7 @@ export function EducatorsPage({
 
         <section className="hm-container hm-section">
           <div className="hm-heading hm-reveal">
-            <span className="hm-eyebrow">Platforms &amp; Trade-Offs</span>
+            <span className="hm-eyebrow">Platforms &amp; Roadmap</span>
             <h2>Honest capability matrix</h2>
             <p className="hm-sub">No over-claiming: browser sandboxes and iOS still-screenshot rules differ from Android FLAG_SECURE.</p>
           </div>
@@ -167,8 +167,16 @@ export function EducatorsPage({
             </table>
           </div>
 
+          <div className="hm-roadmap hm-reveal">
+            <span className="hm-eyebrow">Multi-Course Roadmap</span>
+            <h3>Ready to host multiple instructors and paid cohorts</h3>
+            <p>
+              The relational <code>courses</code> and <code>enrollments</code> schema migration (<code>001_multi_course.sql</code>) and optional <code>?courseId=</code> API filtering are ready today, with backward-compatible pre-migration support. Self-serve creator uploads, cohort management, and checkout payments are planned next.
+            </p>
+          </div>
+
           <div className="hm-callout hm-reveal">
-            <strong>App-level protection vs. hardware DRM:</strong> RadiantLearn intentionally uses FLAG_SECURE, iOS recording blackout, moving watermarks, short-lived signed URLs, and app-private storage instead of paid Widevine/FairPlay licensing. The live CS50x catalog keeps total media at 9.48 GB decimal to stay within Cloudflare R2’s 10 GB free tier (Lecture 6 omits 1080p; Lectures 7–10 and AI are placeholders).
+            <strong>App-level protection vs. hardware DRM:</strong> RadiantLearn intentionally uses FLAG_SECURE, iOS recording blackout, moving watermarks, short-lived signed URLs, and app-private storage instead of paid Widevine/FairPlay licensing. The featured CS50x catalog keeps total media at 9.48 GB decimal to stay within Cloudflare R2’s 10 GB free tier (Lecture 6 omits 1080p; Lectures 7–10 and AI are placeholders).
           </div>
         </section>
       </main>

@@ -28,7 +28,7 @@ export function LoginPage({
     <div className="centered-screen">
       <div className="lp-wrap">
         <a href="/" className="lp-back" onClick={(e) => { e.preventDefault(); onNavigate('/'); }}>
-          ← Back to CS50x
+          ← Back to Home
         </a>
 
         <main className="login-card">
@@ -50,11 +50,11 @@ export function LoginPage({
                 </button>
               </div>
 
-              <h1 className="login-title">{isSignup ? 'Create your account' : 'Sign in to CS50x'}</h1>
+              <h1 className="login-title">{isSignup ? 'Create your account' : 'Sign in to your courses'}</h1>
               <p className="login-subtitle">
                 {isSignup
-                  ? 'Start watching lectures with synced captions and saved progress.'
-                  : 'Resume your lectures with synced captions and saved progress.'}
+                  ? 'Start watching lectures with synced captions, personal notes, and saved progress.'
+                  : 'Resume your courses with synced captions, personal notes, and saved progress.'}
               </p>
 
               {loginError && <div className="inline-alert inline-alert--danger" role="alert">{loginError}</div>}

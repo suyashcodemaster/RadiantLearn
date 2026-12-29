@@ -15,7 +15,6 @@ export default defineConfig(({ mode }) => {
     process.env.SUPABASE_ANON_KEY ||
     ''
   ).trim();
-
   const apiProxyTarget = (
     localPublicEnv.VITE_API_PROXY_TARGET ||
     process.env.VITE_API_PROXY_TARGET ||
@@ -31,15 +30,20 @@ export default defineConfig(({ mode }) => {
     server: {
       port: 5173,
       proxy: {
-        '/api': {
-          target: apiProxyTarget,
-          changeOrigin: true,
-        },
+        '/api': { target: apiProxyTarget, changeOrigin: true },
       },
     },
     build: {
       outDir: 'dist',
       sourcemap: false,
+      rollupOptions: {
+        output: {
+          manualChunks: {
+            react: ['react', 'react-dom'],
+            supabase: ['@supabase/supabase-js'],
+          },
+        },
+      },
     },
   };
 });

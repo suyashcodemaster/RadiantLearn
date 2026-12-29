@@ -6,6 +6,16 @@ export interface LectureVariant {
   sizeBytes: number;
 }
 
+export interface Course {
+  id: string;
+  slug: string;
+  title: string;
+  description: string;
+  instructorName: string;
+  thumbnailUrl?: string;
+  isPublished: boolean;
+}
+
 export interface Lecture {
   id: string;
   title: string;
@@ -14,6 +24,22 @@ export interface Lecture {
   sortOrder: number;
   variants: LectureVariant[];
   hasCaptions?: boolean; // Optional .srt transcript available in R2
+  courseId?: string;
+  chapter?: string;
+}
+
+export interface BookmarkNote {
+  id: string;
+  lectureId: string;
+  timestampSeconds: number;
+  text: string;
+  createdAt: string;
+}
+
+export interface StudyStreakState {
+  currentStreak: number;
+  longestStreak: number;
+  lastStudyDateKey: string | null;
 }
 
 export interface SignUrlRequest {
@@ -57,5 +83,6 @@ export interface DownloadRecord {
   totalBytes: number;
   localUri: string; // Final path inside FileSystem.documentDirectory
   partUri: string; // Temporary .part path
+  captionsLocalUri?: string; // Bundled offline .srt transcript, if available
   errorMessage?: string;
 }

@@ -15,15 +15,75 @@ interface AuthContext {
 }
 
 const CORS_METHODS = 'GET, POST, OPTIONS';
-const CORS_HEADERS = 'Authorization, Content-Type, x-device-id, x-claim-session';
+const CORS_HEADERS = 'Authorization, Content-Type, If-None-Match, x-device-id, x-claim-session';
 
-export const VALID_QUALITIES: ReadonlySet<QualityOption> = new Set([
+const VALID_QUALITIES: ReadonlySet<QualityOption> = new Set([
   'audio',
   '360p',
   '480p',
   '720p',
   '1080p',
 ]);
+
+const ERROR_MAP = {
+  METHOD_NOT_ALLOWED: { status: 405, error: 'Method Not Allowed' },
+  UNAUTHORIZED: { status: 401, error: 'Missing or invalid Authorization header' },
+  AUTH_SERVICE_ERROR: { status: 502, error: 'Authentication service unavailable' },
+  MISSING_DEVICE_ID: { status: 400, error: 'Missing or empty x-device-id header' },
+  PROFILE_LOAD_FAILED: { status: 500, error: 'Failed to load user profile' },
+  PROFILE_CREATE_FAILED: { status: 500, error: 'Failed to create user profile' },
+  SUBSCRIPTION_EXPIRED: { status: 403, error: 'Subscription Expired' },
+  SESSION_ACTIVE_ELSEWHERE: { status: 403, error: 'Session Active Elsewhere' },
+  SESSION_UPDATE_FAILED: { status: 500, error: 'Failed to update active session' },
+  INVALID_BODY: { status: 400, error: 'Invalid JSON request body' },
+  INVALID_LECTURE_ID: { status: 400, error: 'lectureId is required' },
+  INVALID_QUALITY: { status: 400, error: 'quality must be one of audio, 360p, 480p, 720p, 1080p' },
+  LECTURES_LOAD_FAILED: { status: 500, error: 'Failed to load lectures' },
+  LECTURE_LOAD_FAILED: { status: 500, error: 'Failed to load lecture' },
+  LECTURE_NOT_FOUND: { status: 404, error: 'Lecture not found' },
+  LECTURE_UNAVAILABLE: { status: 404, error: 'Lecture is not yet available' },
+  VARIANT_NOT_FOUND: { status: 404, error: 'Requested quality is not available for this lecture' },
+  INTERNAL_ERROR: { status: 500, error: 'Internal Server Error' },
+} as const;
+
+type ApiErrorCode = keyof typeof ERROR_MAP;
+
+export class TtlCache<T> {
+  private readonly store = new Map<string, { value: T; expiresAt: number }>();
+
+  constructor(
+    private readonly ttlMs: number,
+    private readonly maxEntries = 128
+  ) {}
+
+  get(key: string): T | undefined {
+    const entry = this.store.get(key);
+    if (!entry) return undefined;
+    if (Date.now() >= entry.expiresAt) {
+      this.store.delete(key);
+      return undefined;
+    }
+    this.store.delete(key);
+    this.store.set(key, entry);
+    return entry.value;
+  }
+
+  set(key: string, value: T): void {
+    const now = Date.now();
+    if (this.store.has(key)) {
+      this.store.delete(key);
+    } else if (this.store.size >= this.maxEntries) {
+      for (const [k, v] of this.store) {
+        if (now >= v.expiresAt) this.store.delete(k);
+      }
+      if (this.store.size >= this.maxEntries) {
+        const oldest = this.store.keys().next().value;
+        if (oldest !== undefined) this.store.delete(oldest);
+      }
+    }
+    this.store.set(key, { value, expiresAt: now + this.ttlMs });
+  }
+}
 
 let cachedAdminClient: SupabaseClient | null = null;
 
@@ -50,6 +110,7 @@ export function handleCors(req: VercelRequest, res: VercelResponse): boolean {
 
   if (originAllowed && origin) {
     res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Expose-Headers', 'ETag');
     res.setHeader('Vary', 'Origin');
   }
   if (originAllowed || req.method === 'OPTIONS') {
@@ -76,6 +137,20 @@ export function sendJson<T extends object>(
   res.status(status).json(payload);
 }
 
+export function sendError(
+  res: VercelResponse,
+  code: ApiErrorCode,
+  serverTime?: string,
+  overrideMessage?: string
+): void {
+  const entry = ERROR_MAP[code];
+  sendJson(res, entry.status, {
+    error: overrideMessage ?? entry.error,
+    code,
+    ...(serverTime ? { serverTime } : {}),
+  });
+}
+
 export function parseBody(req: VercelRequest): Record<string, unknown> | null {
   if (req.body === undefined || req.body === null) return {};
   if (typeof req.body === 'string') {
@@ -95,14 +170,19 @@ export function parseBody(req: VercelRequest): Record<string, unknown> | null {
     : null;
 }
 
+export function parseQuality(raw: unknown): QualityOption | null {
+  return typeof raw === 'string' && VALID_QUALITIES.has(raw as QualityOption)
+    ? (raw as QualityOption)
+    : null;
+}
+
 export function normalizeVariants(raw: unknown): LectureVariant[] {
   if (!Array.isArray(raw)) return [];
   return raw.filter((item): item is LectureVariant => {
     if (typeof item !== 'object' || item === null) return false;
     const v = item as Record<string, unknown>;
     return (
-      typeof v.quality === 'string' &&
-      VALID_QUALITIES.has(v.quality as QualityOption) &&
+      parseQuality(v.quality) !== null &&
       typeof v.r2Key === 'string' &&
       v.r2Key.trim().length > 0 &&
       typeof v.sizeBytes === 'number' &&
@@ -131,7 +211,7 @@ export async function requireAuth(
   const authHeader = getHeader(req, 'authorization');
   const token = authHeader ? /^Bearer\s+(.+)$/i.exec(authHeader)?.[1]?.trim() : undefined;
   if (!token) {
-    sendJson(res, 401, { error: 'Missing or invalid Authorization header', code: 'UNAUTHORIZED', serverTime });
+    sendError(res, 'UNAUTHORIZED', serverTime);
     return null;
   }
 
@@ -139,17 +219,17 @@ export async function requireAuth(
   const { data: userData, error: userError } = await admin.auth.getUser(token);
   if (userError && typeof userError.status === 'number' && userError.status >= 500) {
     console.error('Supabase auth service error:', userError.message);
-    sendJson(res, 502, { error: 'Authentication service unavailable', code: 'AUTH_SERVICE_ERROR', serverTime });
+    sendError(res, 'AUTH_SERVICE_ERROR', serverTime);
     return null;
   }
   if (userError || !userData.user) {
-    sendJson(res, 401, { error: 'Invalid or expired access token', code: 'UNAUTHORIZED', serverTime });
+    sendError(res, 'UNAUTHORIZED', serverTime, 'Invalid or expired access token');
     return null;
   }
 
   const deviceId = getHeader(req, 'x-device-id');
   if (!deviceId) {
-    sendJson(res, 400, { error: 'Missing or empty x-device-id header', code: 'MISSING_DEVICE_ID', serverTime });
+    sendError(res, 'MISSING_DEVICE_ID', serverTime);
     return null;
   }
 
@@ -163,7 +243,7 @@ export async function requireAuth(
   let { data: profile, error: profileError } = await fetchProfile();
   if (profileError) {
     console.error('Failed to fetch user profile:', profileError.message);
-    sendJson(res, 500, { error: 'Failed to load user profile', code: 'PROFILE_LOAD_FAILED', serverTime });
+    sendError(res, 'PROFILE_LOAD_FAILED', serverTime);
     return null;
   }
 
@@ -183,14 +263,14 @@ export async function requireAuth(
     }
     if (insertError.code !== '23505') {
       console.error('Failed to create user profile:', insertError.message);
-      sendJson(res, 500, { error: 'Failed to create user profile', code: 'PROFILE_CREATE_FAILED', serverTime: currentServerTime });
+      sendError(res, 'PROFILE_CREATE_FAILED', currentServerTime);
       return null;
     }
 
     ({ data: profile, error: profileError } = await fetchProfile());
     if (profileError) {
       console.error('Failed to refetch user profile:', profileError.message);
-      sendJson(res, 500, { error: 'Failed to load user profile', code: 'PROFILE_LOAD_FAILED', serverTime: currentServerTime });
+      sendError(res, 'PROFILE_LOAD_FAILED', currentServerTime);
       return null;
     }
   }
@@ -204,7 +284,7 @@ export async function requireAuth(
     !Number.isFinite(expiresAtMs) ||
     expiresAtMs <= nowMs
   ) {
-    sendJson(res, 403, { error: 'Subscription Expired', code: 'SUBSCRIPTION_EXPIRED', serverTime: currentServerTime });
+    sendError(res, 'SUBSCRIPTION_EXPIRED', currentServerTime);
     return null;
   }
 
@@ -214,7 +294,7 @@ export async function requireAuth(
     profile.active_device_id !== deviceId &&
     !claimSession
   ) {
-    sendJson(res, 403, { error: 'Session Active Elsewhere', code: 'SESSION_ACTIVE_ELSEWHERE', serverTime: currentServerTime });
+    sendError(res, 'SESSION_ACTIVE_ELSEWHERE', currentServerTime);
     return null;
   }
 
@@ -231,11 +311,11 @@ export async function requireAuth(
       .maybeSingle<{ active_device_id: string | null }>();
     if (updateError) {
       console.error('Failed to update active_device_id:', updateError.message);
-      sendJson(res, 500, { error: 'Failed to update active session', code: 'SESSION_UPDATE_FAILED', serverTime: currentServerTime });
+      sendError(res, 'SESSION_UPDATE_FAILED', currentServerTime);
       return null;
     }
     if (!updatedRow) {
-      sendJson(res, 403, { error: 'Session Active Elsewhere', code: 'SESSION_ACTIVE_ELSEWHERE', serverTime: currentServerTime });
+      sendError(res, 'SESSION_ACTIVE_ELSEWHERE', currentServerTime);
       return null;
     }
   }

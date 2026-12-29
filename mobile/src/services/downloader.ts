@@ -13,7 +13,17 @@ const PERSIST_INTERVAL_BYTES = 500 * 1024;
 const MAX_AUTH_REFRESHES = 3;
 const MAX_STALLS = 3;
 
+const ALLOWED_TRANSITIONS: Readonly<Record<DownloadStatus, ReadonlySet<DownloadStatus>>> = {
+  idle: new Set<DownloadStatus>(['idle', 'downloading', 'paused', 'completed', 'error']),
+  downloading: new Set<DownloadStatus>(['downloading', 'paused', 'completed', 'error']),
+  paused: new Set<DownloadStatus>(['paused', 'downloading', 'completed', 'error']),
+  completed: new Set<DownloadStatus>(['completed', 'downloading', 'error']),
+  error: new Set<DownloadStatus>(['error', 'downloading', 'paused']),
+};
+
 type AbortReason = 'pause' | 'abort' | 'wifi_drop' | null;
+type QueueItem = { lecture: Lecture; quality: QualityOption };
+type Waiter = { resolve: () => void; reject: (error: unknown) => void };
 type ActiveTask = {
   lecture: Lecture;
   quality: QualityOption;
@@ -25,12 +35,16 @@ type DownloadListener = (records: Record<string, DownloadRecord>) => void;
 
 const listeners = new Set<DownloadListener>();
 const activeTasks = new Map<string, ActiveTask>();
-const autoPausedByWifi = new Map<string, { lecture: Lecture; quality: QualityOption }>();
+const autoPausedByWifi = new Map<string, QueueItem>();
+const downloadQueue: QueueItem[] = [];
+const queuedIds = new Set<string>();
+const waiters = new Map<string, Waiter[]>();
 
 let recordsCache: Record<string, DownloadRecord> = {};
 let hydrated = false;
 let hydratePromise: Promise<void> | null = null;
 let netInfoUnsub: (() => void) | null = null;
+let draining = false;
 let isCellular = false;
 
 // Reads mutable abort reason without stale TS control-flow narrowing across awaits.
@@ -43,6 +57,12 @@ const formatMb = (bytes: number) => `${Math.ceil(bytes / (1024 * 1024))} MB`;
 const isAbortErr = (e: unknown) =>
   (e instanceof Error && e.name === 'AbortError') ||
   (typeof e === 'object' && e !== null && (e as { name?: unknown }).name === 'AbortError');
+
+function ensureDir(): Directory {
+  const dir = lecturesDir();
+  if (!dir.exists) dir.create({ intermediates: true, idempotent: true });
+  return dir;
+}
 
 function lectureFiles(lectureId: string, quality: QualityOption) {
   const dir = lecturesDir();
@@ -58,6 +78,7 @@ function makeRecord(
   totalBytes: number,
   localUri: string,
   partUri: string,
+  captionsLocalUri?: string,
   errorMessage?: string
 ): DownloadRecord {
   return {
@@ -68,11 +89,13 @@ function makeRecord(
     totalBytes,
     localUri,
     partUri,
+    ...(captionsLocalUri ? { captionsLocalUri } : {}),
     ...(errorMessage ? { errorMessage } : {}),
   };
 }
 
-function safeSize(uri: string): number {
+function safeSize(uri?: string): number {
+  if (!uri) return 0;
   try {
     const file = new File(uri);
     return file.exists ? file.size : 0;
@@ -82,7 +105,8 @@ function safeSize(uri: string): number {
   }
 }
 
-function safeDelete(uri: string): void {
+function safeDelete(uri?: string): void {
+  if (!uri) return;
   try {
     const file = new File(uri);
     if (file.exists) file.delete();
@@ -96,7 +120,27 @@ function emit(): void {
   for (const listener of listeners) listener(snapshot);
 }
 
+function settleWaiters(lectureId: string, error?: unknown): void {
+  const list = waiters.get(lectureId);
+  if (!list) return;
+  waiters.delete(lectureId);
+  for (const w of list) error !== undefined ? w.reject(error) : w.resolve();
+}
+
+function removeFromQueue(lectureId: string): void {
+  if (!queuedIds.delete(lectureId)) return;
+  const idx = downloadQueue.findIndex((item) => item.lecture.id === lectureId);
+  if (idx >= 0) downloadQueue.splice(idx, 1);
+  settleWaiters(lectureId);
+  emit();
+}
+
 async function setRecord(record: DownloadRecord): Promise<void> {
+  const prevStatus: DownloadStatus = recordsCache[record.lectureId]?.status ?? 'idle';
+  if (!ALLOWED_TRANSITIONS[prevStatus].has(record.status)) {
+    logDebug('warn', 'DOWNLOAD', `Rejected transition ${record.lectureId}: ${prevStatus} -> ${record.status}`);
+    return;
+  }
   recordsCache[record.lectureId] = record;
   emit();
   await saveDownload(record);
@@ -143,6 +187,32 @@ async function signUrl(lectureId: string, quality: QualityOption) {
   });
 }
 
+async function bundleCaptions(lectureId: string, captionsUrl: string): Promise<string | undefined> {
+  try {
+    const res = await fetch(captionsUrl);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const srt = await res.text();
+    if (!srt.trim()) throw new Error('Empty transcript');
+    const file = new File(ensureDir(), `${sanitize(lectureId)}_captions.srt`);
+    file.create({ intermediates: true, overwrite: true });
+    await file.write(srt);
+    logDebug('info', 'DOWNLOAD', `Bundled captions ${lectureId} (${srt.length} chars)`);
+    return file.uri;
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    console.warn('[downloader] Non-fatal caption bundle error:', lectureId, error);
+    logDebug('warn', 'DOWNLOAD', `Caption bundle skipped ${lectureId}: ${msg}`);
+    return undefined;
+  }
+}
+
+function isCompletedOnDisk(lecture: Lecture, quality: QualityOption): boolean {
+  const variant = lecture.variants.find((v) => v.quality === quality);
+  const rec = recordsCache[lecture.id];
+  if (!variant || variant.sizeBytes <= 0 || rec?.status !== 'completed' || rec.quality !== quality) return false;
+  return safeSize(rec.localUri) === variant.sizeBytes;
+}
+
 async function onNetChange(state: NetInfoState): Promise<void> {
   const onWifi = isWifi(state);
   isCellular = isCell(state);
@@ -154,7 +224,19 @@ async function onNetChange(state: NetInfoState): Promise<void> {
     return;
   }
 
-  if (wifiOnly && !onWifi && activeTasks.size > 0) {
+  if (wifiOnly && !onWifi && (activeTasks.size > 0 || downloadQueue.length > 0)) {
+    while (downloadQueue.length > 0) {
+      const queued = downloadQueue.shift()!;
+      queuedIds.delete(queued.lecture.id);
+      autoPausedByWifi.set(queued.lecture.id, queued);
+      const { finalFile, partFile } = lectureFiles(queued.lecture.id, queued.quality);
+      const size = queued.lecture.variants.find((v) => v.quality === queued.quality)?.sizeBytes ?? 0;
+      await setRecord(
+        makeRecord(queued.lecture.id, queued.quality, 'paused', safeSize(partFile.uri), size, finalFile.uri, partFile.uri, recordsCache[queued.lecture.id]?.captionsLocalUri, 'Waiting for Wi-Fi to download')
+      );
+      settleWaiters(queued.lecture.id);
+    }
+
     const pauses: Promise<void>[] = [];
     for (const [lectureId, task] of activeTasks.entries()) {
       if (task.reason !== null) continue;
@@ -165,19 +247,18 @@ async function onNetChange(state: NetInfoState): Promise<void> {
       logDebug('warn', 'DOWNLOAD', `Paused ${lectureId} (Wi-Fi dropped)`);
     }
     await Promise.allSettled(pauses);
+    emit();
     return;
   }
 
   if (onWifi && autoPausedByWifi.size > 0) {
     const queued = Array.from(autoPausedByWifi.values());
     autoPausedByWifi.clear();
-    for (const entry of queued) {
-      logDebug('info', 'DOWNLOAD', `Auto-resuming ${entry.lecture.id} (Wi-Fi restored)`);
-      resumeDownload(entry.lecture, entry.quality).catch((error) => {
-        console.warn('[downloader] Auto-resume on Wi-Fi failed:', entry.lecture.id, error);
-        logDebug('error', 'DOWNLOAD', `Auto-resume failed ${entry.lecture.id}: ${formatError(error)}`);
-      });
-    }
+    logDebug('info', 'DOWNLOAD', `Wi-Fi restored — re-queueing ${queued.length} download(s)`);
+    enqueueDownloads(queued).catch((error) => {
+      console.warn('[downloader] Auto-resume on Wi-Fi failed:', error);
+      logDebug('error', 'DOWNLOAD', `Auto-resume failed: ${formatError(error)}`);
+    });
   }
 }
 
@@ -214,10 +295,17 @@ async function ensureHydrated(): Promise<void> {
 
 function queuedRemaining(excludeId: string): number {
   let sum = 0;
+  const counted = new Set<string>();
   for (const r of Object.values(recordsCache)) {
     if (r.lectureId !== excludeId && (r.status === 'downloading' || r.status === 'paused')) {
       sum += Math.max(0, r.totalBytes - r.downloadedBytes);
+      counted.add(r.lectureId);
     }
+  }
+  for (const item of downloadQueue) {
+    if (item.lecture.id === excludeId || counted.has(item.lecture.id)) continue;
+    const size = item.lecture.variants.find((v) => v.quality === item.quality)?.sizeBytes ?? 0;
+    sum += size;
   }
   return sum;
 }
@@ -235,12 +323,16 @@ async function runDownload(
   const partUri = partFile.uri;
   let downloaded = initialBytes;
   let total = variantSize;
+  let captionsLocalUri =
+    recordsCache[lecture.id]?.captionsLocalUri && safeSize(recordsCache[lecture.id]?.captionsLocalUri) > 0
+      ? recordsCache[lecture.id]?.captionsLocalUri
+      : undefined;
   let authRefreshes = 0;
   let stalls = 0;
   let resetForRange = false;
 
   const save = (status: DownloadStatus, bytes = downloaded, msg?: string) =>
-    setRecord(makeRecord(lecture.id, quality, status, bytes, total, finalUri, partUri, msg));
+    setRecord(makeRecord(lecture.id, quality, status, bytes, total, finalUri, partUri, captionsLocalUri, msg));
 
   if (getAbortReason(task) === 'abort') return;
   await save('downloading');
@@ -248,6 +340,9 @@ async function runDownload(
 
   let signed = await signUrl(lecture.id, quality);
   if (signed.sizeBytes > 0) total = signed.sizeBytes;
+  if (lecture.hasCaptions && signed.captionsUrl && !captionsLocalUri) {
+    captionsLocalUri = await bundleCaptions(lecture.id, signed.captionsUrl);
+  }
 
   while (!controller.signal.aborted) {
     if (total > 0 && downloaded === total && partFile.exists) break;
@@ -361,20 +456,11 @@ async function runDownload(
   logDebug('info', 'DOWNLOAD', `Completed ${lecture.id} ${quality} bytes=${finalSize}`);
 }
 
-export async function downloadLecture(lecture: Lecture, quality: QualityOption): Promise<void> {
-  await ensureHydrated();
-
-  const existingTask = activeTasks.get(lecture.id);
-  if (existingTask) {
-    if (existingTask.quality === quality) return existingTask.promise;
-    await pauseDownload(lecture.id);
-  }
-
+async function startImmediateDownload(lecture: Lecture, quality: QualityOption): Promise<void> {
   const variant = lecture.variants.find((item) => item.quality === quality);
   if (!variant) throw new Error(`Quality "${quality}" is not available for this lecture.`);
 
-  const dir = lecturesDir();
-  if (!dir.exists) dir.create({ intermediates: true, idempotent: true });
+  ensureDir();
   const { finalFile, partFile } = lectureFiles(lecture.id, quality);
   const finalUri = finalFile.uri;
   const partUri = partFile.uri;
@@ -384,6 +470,7 @@ export async function downloadLecture(lecture: Lecture, quality: QualityOption):
     safeDelete(previous.localUri);
     safeDelete(previous.partUri);
   }
+  const existingCaptions = previous?.captionsLocalUri;
 
   let partBytes = safeSize(partUri);
   if (partBytes > variant.sizeBytes) {
@@ -391,15 +478,7 @@ export async function downloadLecture(lecture: Lecture, quality: QualityOption):
     partBytes = 0;
   }
 
-  if (
-    finalFile.exists &&
-    finalFile.size === variant.sizeBytes &&
-    variant.sizeBytes > 0 &&
-    previous?.quality === quality &&
-    previous?.status === 'completed'
-  ) {
-    return;
-  }
+  if (isCompletedOnDisk(lecture, quality)) return;
 
   const needed = previous?.quality === quality && partBytes > 0 ? Math.max(0, variant.sizeBytes - partBytes) : variant.sizeBytes;
   const required = needed + FREE_DISK_BUFFER_BYTES + queuedRemaining(lecture.id);
@@ -407,7 +486,7 @@ export async function downloadLecture(lecture: Lecture, quality: QualityOption):
   if (Number.isFinite(free) && free < required) {
     const msg = `Not enough storage space. Need ${formatMb(required)} free (includes 150 MB buffer), but only ${formatMb(free)} is available.`;
     logDebug('error', 'DOWNLOAD', `Disk check failed ${lecture.id}: need=${required} free=${free}`);
-    await setRecord(makeRecord(lecture.id, quality, 'error', partBytes, variant.sizeBytes, finalUri, partUri, msg));
+    await setRecord(makeRecord(lecture.id, quality, 'error', partBytes, variant.sizeBytes, finalUri, partUri, existingCaptions, msg));
     throw new Error(msg);
   }
 
@@ -416,7 +495,7 @@ export async function downloadLecture(lecture: Lecture, quality: QualityOption):
   if (settings.wifiOnlyDownloads && !isWifi(netState)) {
     autoPausedByWifi.set(lecture.id, { lecture, quality });
     logDebug('warn', 'DOWNLOAD', `Waiting for Wi-Fi: ${lecture.id} ${quality}`);
-    await setRecord(makeRecord(lecture.id, quality, 'paused', partBytes, variant.sizeBytes, finalUri, partUri, 'Waiting for Wi-Fi to download'));
+    await setRecord(makeRecord(lecture.id, quality, 'paused', partBytes, variant.sizeBytes, finalUri, partUri, existingCaptions, 'Waiting for Wi-Fi to download'));
     return;
   }
 
@@ -428,13 +507,13 @@ export async function downloadLecture(lecture: Lecture, quality: QualityOption):
         const reason = getAbortReason(task);
         if (reason === 'abort') return;
         await setRecord(
-          makeRecord(lecture.id, quality, 'paused', safeSize(partUri), variant.sizeBytes, finalUri, partUri, reason === 'wifi_drop' ? 'Paused — waiting for Wi-Fi' : undefined)
+          makeRecord(lecture.id, quality, 'paused', safeSize(partUri), variant.sizeBytes, finalUri, partUri, recordsCache[lecture.id]?.captionsLocalUri, reason === 'wifi_drop' ? 'Paused — waiting for Wi-Fi' : undefined)
         );
         return;
       }
       const msg = formatError(error);
       logDebug('error', 'DOWNLOAD', `Failed ${lecture.id}: ${msg}`);
-      await setRecord(makeRecord(lecture.id, quality, 'error', safeSize(partUri), variant.sizeBytes, finalUri, partUri, msg));
+      await setRecord(makeRecord(lecture.id, quality, 'error', safeSize(partUri), variant.sizeBytes, finalUri, partUri, recordsCache[lecture.id]?.captionsLocalUri, msg));
       throw error instanceof Error ? error : new Error(msg);
     })
     .finally(() => {
@@ -445,9 +524,121 @@ export async function downloadLecture(lecture: Lecture, quality: QualityOption):
   return task.promise;
 }
 
+async function drainQueue(): Promise<void> {
+  if (draining || activeTasks.size > 0) return;
+  draining = true;
+  try {
+    while (downloadQueue.length > 0 && activeTasks.size === 0) {
+      const [settings, netState] = await Promise.all([getSettings(), NetInfo.fetch()]);
+      isCellular = isCell(netState);
+      if (settings.wifiOnlyDownloads && !isWifi(netState)) {
+        while (downloadQueue.length > 0) {
+          const item = downloadQueue.shift()!;
+          queuedIds.delete(item.lecture.id);
+          autoPausedByWifi.set(item.lecture.id, item);
+          const { finalFile, partFile } = lectureFiles(item.lecture.id, item.quality);
+          const size = item.lecture.variants.find((v) => v.quality === item.quality)?.sizeBytes ?? 0;
+          await setRecord(
+            makeRecord(item.lecture.id, item.quality, 'paused', safeSize(partFile.uri), size, finalFile.uri, partFile.uri, recordsCache[item.lecture.id]?.captionsLocalUri, 'Waiting for Wi-Fi to download')
+          );
+          settleWaiters(item.lecture.id);
+        }
+        break;
+      }
+
+      const next = downloadQueue.shift()!;
+      queuedIds.delete(next.lecture.id);
+      emit();
+      try {
+        await startImmediateDownload(next.lecture, next.quality);
+        settleWaiters(next.lecture.id);
+      } catch (error) {
+        settleWaiters(next.lecture.id, error);
+      }
+    }
+  } finally {
+    draining = false;
+  }
+}
+
+export function getQueuedLectureIds(): string[] {
+  return Array.from(queuedIds);
+}
+
+export async function enqueueDownloads(items: QueueItem[]): Promise<{ queued: number; skipped: number }> {
+  await ensureHydrated();
+  let queued = 0;
+  let skipped = 0;
+
+  const [settings, netState] = await Promise.all([getSettings(), NetInfo.fetch()]);
+  isCellular = isCell(netState);
+  const waitWifi = settings.wifiOnlyDownloads && !isWifi(netState);
+
+  for (const item of items) {
+    const variant = item.lecture.variants.find((v) => v.quality === item.quality);
+    if (!variant || isCompletedOnDisk(item.lecture, item.quality) || activeTasks.has(item.lecture.id) || queuedIds.has(item.lecture.id)) {
+      skipped += 1;
+      continue;
+    }
+
+    if (waitWifi) {
+      autoPausedByWifi.set(item.lecture.id, item);
+      const { finalFile, partFile } = lectureFiles(item.lecture.id, item.quality);
+      await setRecord(
+        makeRecord(item.lecture.id, item.quality, 'paused', safeSize(partFile.uri), variant.sizeBytes, finalFile.uri, partFile.uri, recordsCache[item.lecture.id]?.captionsLocalUri, 'Waiting for Wi-Fi to download')
+      );
+      queued += 1;
+      continue;
+    }
+
+    downloadQueue.push(item);
+    queuedIds.add(item.lecture.id);
+    queued += 1;
+  }
+
+  if (queued > 0) {
+    logDebug('info', 'DOWNLOAD', `Enqueued ${queued} lecture(s), skipped ${skipped}${waitWifi ? ' (waiting for Wi-Fi)' : ''}`);
+    emit();
+    if (!waitWifi) void drainQueue();
+  }
+  return { queued, skipped };
+}
+
+export async function downloadLecture(lecture: Lecture, quality: QualityOption): Promise<void> {
+  await ensureHydrated();
+
+  const existingTask = activeTasks.get(lecture.id);
+  if (existingTask) {
+    if (existingTask.quality === quality) return existingTask.promise;
+    await pauseDownload(lecture.id);
+  }
+
+  if (activeTasks.size > 0) {
+    if (!queuedIds.has(lecture.id)) {
+      downloadQueue.push({ lecture, quality });
+      queuedIds.add(lecture.id);
+      logDebug('info', 'DOWNLOAD', `Queued ${lecture.id} ${quality} behind active download`);
+      emit();
+    }
+    return new Promise<void>((resolve, reject) => {
+      const list = waiters.get(lecture.id) ?? [];
+      list.push({ resolve, reject });
+      waiters.set(lecture.id, list);
+      void drainQueue();
+    });
+  }
+
+  try {
+    await startImmediateDownload(lecture, quality);
+  } finally {
+    void drainQueue();
+  }
+}
+
 export async function pauseDownload(lectureId: string): Promise<void> {
   await ensureHydrated();
   autoPausedByWifi.delete(lectureId);
+  removeFromQueue(lectureId);
   const task = activeTasks.get(lectureId);
   if (task) {
     task.reason = 'pause';
@@ -468,6 +659,7 @@ export const resumeDownload = (lecture: Lecture, quality: QualityOption): Promis
 export async function deleteDownloadedLecture(lectureId: string): Promise<void> {
   await ensureHydrated();
   autoPausedByWifi.delete(lectureId);
+  removeFromQueue(lectureId);
   const task = activeTasks.get(lectureId);
   if (task) {
     task.reason = 'abort';
@@ -478,6 +670,7 @@ export async function deleteDownloadedLecture(lectureId: string): Promise<void> 
   if (existing) {
     safeDelete(existing.localUri);
     safeDelete(existing.partUri);
+    safeDelete(existing.captionsLocalUri);
   }
   try {
     const dir = lecturesDir();
@@ -498,6 +691,12 @@ export async function deleteDownloadedLecture(lectureId: string): Promise<void> 
 
 export async function abortAllDownloads(): Promise<void> {
   autoPausedByWifi.clear();
+  downloadQueue.length = 0;
+  const pendingIds = Array.from(queuedIds);
+  queuedIds.clear();
+  for (const id of pendingIds) settleWaiters(id);
+  for (const id of Array.from(waiters.keys())) settleWaiters(id);
+
   const tasks = Array.from(activeTasks.values());
   for (const task of tasks) {
     task.reason = 'abort';
@@ -507,7 +706,9 @@ export async function abortAllDownloads(): Promise<void> {
   activeTasks.clear();
   recordsCache = {};
   emit();
-  if (tasks.length > 0) logDebug('info', 'DOWNLOAD', `Aborted ${tasks.length} active download(s)`);
+  if (tasks.length > 0 || pendingIds.length > 0) {
+    logDebug('info', 'DOWNLOAD', `Aborted ${tasks.length} active, cleared ${pendingIds.length} queued`);
+  }
 }
 
 export function subscribeDownloads(listener: DownloadListener): () => void {

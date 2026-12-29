@@ -10,22 +10,27 @@ import {
   ScrollView,
   StyleSheet,
   Text,
+  TextInput,
   TouchableOpacity,
   View,
   type AppStateStatus,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
-import type { Lecture, QualityOption } from '../../../shared/contracts';
+import type { BookmarkNote, Lecture, QualityOption } from '../../../shared/contracts';
 import { Watermark } from '../components/Watermark';
 import { DEFAULT_DAILY_CAP_MB, REWIND_AWAY_MS, REWIND_SECONDS } from '../config';
 import { ApiError, signLectureUrl } from '../lib/api';
 import { logDebug } from '../lib/debugLog';
 import {
+  deleteBookmark,
+  getBookmarks,
   getDataUsage,
   getDownloads,
   getProgress,
   getSettings,
+  recordStudyActivity,
+  saveBookmark,
   saveProgress,
   subscribeSettings,
 } from '../lib/storage';
@@ -51,10 +56,27 @@ export interface PlayerScreenProps {
 type SrtCue = { id: string; startSeconds: number; endSeconds: number; text: string };
 
 const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2] as const;
+const SLEEP_OPTIONS = [15, 30, 45, 60] as const;
 const QUALITY_ORDER: QualityOption[] = ['audio', '360p', '480p', '720p', '1080p'];
 const USAGE_FLUSH_BYTES = 256 * 1024;
 const PROGRESS_SAVE_MS = 5000;
 const MAX_STREAM_REFRESHES = 3;
+
+function findActiveCueIndex(cues: SrtCue[], seconds: number): number {
+  let lo = 0;
+  let hi = cues.length - 1;
+  let candidate = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (cues[mid].startSeconds <= seconds) {
+      candidate = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return candidate >= 0 && seconds <= cues[candidate].endSeconds + 1 ? candidate : -1;
+}
 
 const qLabel = (q: QualityOption) => (q === 'audio' ? 'Audio-Only' : q);
 const isCell = (connected: boolean | null, type: NetInfoStateType) =>
@@ -137,8 +159,21 @@ export function PlayerScreen({
   const [showDailyDataBar, setShowDailyDataBar] = useState(true);
   const [dailyCapMb, setDailyCapMb] = useState(DEFAULT_DAILY_CAP_MB);
   const [dailyUsedBytes, setDailyUsedBytes] = useState(0);
+  const [notesVisible, setNotesVisible] = useState(false);
+  const [bookmarks, setBookmarks] = useState<BookmarkNote[]>([]);
+  const [noteDraft, setNoteDraft] = useState('');
+  const [noteSaving, setNoteSaving] = useState(false);
+  const [loopA, setLoopA] = useState<number | null>(null);
+  const [loopB, setLoopB] = useState<number | null>(null);
+  const [loopHint, setLoopHint] = useState<string | null>(null);
+  const [sleepMinutes, setSleepMinutes] = useState<number | null>(null);
+  const [sleepRemainingSec, setSleepRemainingSec] = useState<number | null>(null);
 
   const mountedRef = useRef(true);
+  const loopARef = useRef<number | null>(null);
+  const loopBRef = useRef<number | null>(null);
+  const sleepEndAtRef = useRef<number | null>(null);
+  const studyRecordedRef = useRef(false);
   const appStateRef = useRef<AppStateStatus>(
     AppState.currentState === 'background' || AppState.currentState === 'inactive' ? AppState.currentState : 'active'
   );
@@ -353,6 +388,11 @@ export function PlayerScreen({
         if (mountedRef.current) setDailyUsedBytes(u.dailyCellularBytes);
       })
       .catch((err) => console.warn('[player] Failed to read data usage:', err));
+    getBookmarks(lecture.id)
+      .then((list) => {
+        if (mountedRef.current) setBookmarks(list);
+      })
+      .catch((err) => console.warn('[player] Failed to read bookmarks:', err));
     NetInfo.fetch()
       .then((s) => {
         isCellularRef.current = isCell(s.isConnected, s.type);
@@ -442,6 +482,31 @@ export function PlayerScreen({
     pendingAutoPlayRef.current = false;
   });
 
+  useEffect(() => {
+    if (sleepMinutes === null) {
+      sleepEndAtRef.current = null;
+      setSleepRemainingSec(null);
+      return;
+    }
+    const endAt = Date.now() + sleepMinutes * 60_000;
+    sleepEndAtRef.current = endAt;
+    setSleepRemainingSec(sleepMinutes * 60);
+    const timer = setInterval(() => {
+      const remaining = Math.ceil(((sleepEndAtRef.current ?? endAt) - Date.now()) / 1000);
+      if (remaining <= 0) {
+        clearInterval(timer);
+        sleepEndAtRef.current = null;
+        setSleepMinutes(null);
+        setSleepRemainingSec(null);
+        player.pause();
+        logDebug('info', 'PLAYER', 'sleep timer paused playback');
+      } else {
+        setSleepRemainingSec(remaining);
+      }
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [player, sleepMinutes]);
+
   useEventListener(player, 'playingChange', ({ isPlaying: next, oldIsPlaying }) => {
     isPlayingRef.current = next;
     setIsPlaying(next);
@@ -449,6 +514,10 @@ export function PlayerScreen({
       if (isCapturedRef.current) {
         player.pause();
         return;
+      }
+      if (!studyRecordedRef.current) {
+        studyRecordedRef.current = true;
+        recordStudyActivity().catch((err) => console.warn('[player] Failed to record study streak:', err));
       }
       if (needsRewindRef.current) {
         needsRewindRef.current = false;
@@ -468,6 +537,18 @@ export function PlayerScreen({
   });
 
   useEventListener(player, 'timeUpdate', ({ currentTime }) => {
+    if (
+      loopARef.current !== null &&
+      loopBRef.current !== null &&
+      loopBRef.current > loopARef.current + 0.5 &&
+      currentTime >= loopBRef.current
+    ) {
+      player.currentTime = loopARef.current;
+      timeRef.current = loopARef.current;
+      setDisplayTime(loopARef.current);
+      lastTrackedTimeRef.current = loopARef.current;
+      return;
+    }
     if (isPlayingRef.current && !isLocalRef.current && lastTrackedTimeRef.current !== null) {
       const delta = currentTime - lastTrackedTimeRef.current;
       const dur = Math.max(durationRef.current, lecture.durationSeconds);
@@ -621,6 +702,24 @@ export function PlayerScreen({
     setTranscriptLoading(true);
     setTranscriptError(null);
     try {
+      // Check bundled offline .srt first before hitting the network.
+      try {
+        const localCaptionsUri = (await getDownloads())[lecture.id]?.captionsLocalUri;
+        if (localCaptionsUri) {
+          const localFile = new File(localCaptionsUri);
+          if (localFile.exists && localFile.size > 0) {
+            const parsedLocal = parseSrt(await localFile.text());
+            if (parsedLocal.length > 0) {
+              setCues(parsedLocal);
+              logDebug('info', 'PLAYER', `Transcript loaded offline ${lecture.id} cues=${parsedLocal.length}`);
+              return;
+            }
+          }
+        }
+      } catch (localErr) {
+        console.warn('[player] Failed reading local captions file:', localErr);
+      }
+
       const refreshCaptions = async (): Promise<string | null> => {
         const signed = await fetchSignedMeta(qualityRef.current);
         if (!signed?.captionsUrl) return null;
@@ -687,12 +786,71 @@ export function PlayerScreen({
     });
   };
 
-  const activeCueIndex = useMemo(() => {
-    for (let i = cues.length - 1; i >= 0; i -= 1) {
-      if (displayTime >= cues[i].startSeconds && displayTime <= cues[i].endSeconds + 1) return i;
+  const handleSetLoopA = () => {
+    const t = timeRef.current;
+    loopARef.current = t;
+    setLoopA(t);
+    setLoopHint(null);
+    if (loopBRef.current !== null && loopBRef.current <= t + 0.5) {
+      loopBRef.current = null;
+      setLoopB(null);
     }
-    return -1;
-  }, [cues, displayTime]);
+  };
+
+  const handleSetLoopB = () => {
+    const t = timeRef.current;
+    if (loopARef.current === null || t <= loopARef.current + 0.5) {
+      setLoopHint('Set B at least 0.5s after A.');
+      return;
+    }
+    loopBRef.current = t;
+    setLoopB(t);
+    setLoopHint(null);
+  };
+
+  const handleClearLoop = () => {
+    loopARef.current = null;
+    loopBRef.current = null;
+    setLoopA(null);
+    setLoopB(null);
+    setLoopHint(null);
+  };
+
+  const handleAddBookmark = async () => {
+    const text = noteDraft.trim();
+    if (!text || noteSaving) return;
+    setNoteSaving(true);
+    try {
+      const updated = await saveBookmark(lecture.id, Math.max(0, timeRef.current), text);
+      if (mountedRef.current) {
+        setBookmarks(updated);
+        setNoteDraft('');
+      }
+      logDebug('info', 'PLAYER', `Saved bookmark ${lecture.id} at ${Math.round(timeRef.current)}s`);
+    } catch (error) {
+      console.warn('[player] Failed to save bookmark:', error);
+    } finally {
+      if (mountedRef.current) setNoteSaving(false);
+    }
+  };
+
+  const handleDeleteBookmark = async (bookmarkId: string) => {
+    try {
+      const updated = await deleteBookmark(lecture.id, bookmarkId);
+      if (mountedRef.current) setBookmarks(updated);
+    } catch (error) {
+      console.warn('[player] Failed to delete bookmark:', error);
+    }
+  };
+
+  const seekToTime = (seconds: number) => {
+    const target = Math.max(0, seconds);
+    player.currentTime = target;
+    timeRef.current = target;
+    setDisplayTime(target);
+  };
+
+  const activeCueIndex = useMemo(() => findActiveCueIndex(cues, displayTime), [cues, displayTime]);
 
   const dailyCapBytes = dailyCapMb * 1024 * 1024;
   const dataFillRatio = dailyCapBytes > 0 ? Math.min(1, Math.max(0, dailyUsedBytes / dailyCapBytes)) : 0;
@@ -710,21 +868,29 @@ export function PlayerScreen({
             {isLocal ? 'Offline' : 'Streaming'} • {qLabel(currentQuality)} • {formatTime(displayTime)} / {formatTime(displayDuration)}
           </Text>
         </View>
-        {lecture.hasCaptions ? (
+        <View style={styles.headerActions}>
           <TouchableOpacity
-            onPress={() => {
-              setTranscriptVisible(true);
-              if (cues.length === 0 && !transcriptLoading) void loadTranscript();
-            }}
+            onPress={() => setNotesVisible(true)}
             style={styles.ccBtn}
             accessibilityRole="button"
-            accessibilityLabel="Open transcript"
+            accessibilityLabel="Open bookmarks and notes"
           >
-            <Text style={styles.ccText}>CC</Text>
+            <Text style={styles.ccText}>{bookmarks.length > 0 ? `Notes (${bookmarks.length})` : 'Notes'}</Text>
           </TouchableOpacity>
-        ) : (
-          <View style={styles.ccSpacer} />
-        )}
+          {lecture.hasCaptions && (
+            <TouchableOpacity
+              onPress={() => {
+                setTranscriptVisible(true);
+                if (cues.length === 0 && !transcriptLoading) void loadTranscript();
+              }}
+              style={styles.ccBtn}
+              accessibilityRole="button"
+              accessibilityLabel="Open transcript"
+            >
+              <Text style={styles.ccText}>CC</Text>
+            </TouchableOpacity>
+          )}
+        </View>
       </View>
 
       {showDailyDataBar && (
@@ -839,6 +1005,49 @@ export function PlayerScreen({
           </View>
         </View>
 
+        <View style={styles.section}>
+          <Text style={styles.sectionLabel}>A–B Loop</Text>
+          <View style={styles.chipRow}>
+            <TouchableOpacity style={[styles.chip, loopA !== null && styles.chipActive]} onPress={handleSetLoopA}>
+              <Text style={[styles.chipText, loopA !== null && styles.selectedText]}>
+                {loopA !== null ? `A: ${formatTime(loopA)}` : 'Set A'}
+              </Text>
+            </TouchableOpacity>
+            <TouchableOpacity style={[styles.chip, loopB !== null && styles.chipActive]} onPress={handleSetLoopB}>
+              <Text style={[styles.chipText, loopB !== null && styles.selectedText]}>
+                {loopB !== null ? `B: ${formatTime(loopB)}` : 'Set B'}
+              </Text>
+            </TouchableOpacity>
+            {(loopA !== null || loopB !== null) && (
+              <TouchableOpacity style={styles.chip} onPress={handleClearLoop}>
+                <Text style={styles.chipText}>Clear</Text>
+              </TouchableOpacity>
+            )}
+          </View>
+          {loopHint && <Text style={styles.dataBarWarn}>{loopHint}</Text>}
+        </View>
+
+        <View style={styles.section}>
+          <View style={styles.rowBetween}>
+            <Text style={styles.sectionLabel}>Sleep Timer</Text>
+            {sleepRemainingSec !== null && <Text style={styles.linkText}>{formatTime(sleepRemainingSec)} left</Text>}
+          </View>
+          <View style={styles.chipRow}>
+            <TouchableOpacity style={[styles.chip, sleepMinutes === null && styles.chipActive]} onPress={() => setSleepMinutes(null)}>
+              <Text style={[styles.chipText, sleepMinutes === null && styles.selectedText]}>Off</Text>
+            </TouchableOpacity>
+            {SLEEP_OPTIONS.map((mins) => (
+              <TouchableOpacity
+                key={mins}
+                style={[styles.chip, sleepMinutes === mins && styles.chipActive]}
+                onPress={() => setSleepMinutes(mins)}
+              >
+                <Text style={[styles.chipText, sleepMinutes === mins && styles.selectedText]}>{mins}m</Text>
+              </TouchableOpacity>
+            ))}
+          </View>
+        </View>
+
         {Boolean(lecture.description) && (
           <View style={styles.section}>
             <Text style={styles.sectionLabel}>About this lecture</Text>
@@ -875,15 +1084,69 @@ export function PlayerScreen({
                     key={cue.id}
                     style={[styles.cueRow, i === activeCueIndex && styles.cueRowActive]}
                     onPress={() => {
-                      player.currentTime = cue.startSeconds;
-                      timeRef.current = cue.startSeconds;
-                      setDisplayTime(cue.startSeconds);
+                      seekToTime(cue.startSeconds);
                       setTranscriptVisible(false);
                     }}
                   >
                     <Text style={styles.cueTime}>{formatTime(cue.startSeconds)}</Text>
                     <Text style={[styles.cueText, i === activeCueIndex && styles.cueTextActive]}>{cue.text}</Text>
                   </TouchableOpacity>
+                ))}
+              </ScrollView>
+            )}
+          </View>
+        </View>
+      </Modal>
+
+      <Modal visible={notesVisible} animationType="slide" transparent onRequestClose={() => setNotesVisible(false)}>
+        <View style={styles.modalBackdrop}>
+          <View style={styles.modalCard}>
+            <View style={styles.modalHeader}>
+              <Text style={styles.modalTitle}>Bookmarks & Notes</Text>
+              <TouchableOpacity onPress={() => setNotesVisible(false)}>
+                <Text style={styles.linkText}>Close</Text>
+              </TouchableOpacity>
+            </View>
+            <View style={styles.noteComposer}>
+              <TextInput
+                value={noteDraft}
+                onChangeText={setNoteDraft}
+                placeholder={`Add note at ${formatTime(displayTime)}…`}
+                placeholderTextColor="#64748B"
+                style={styles.noteInput}
+                returnKeyType="done"
+                onSubmitEditing={() => void handleAddBookmark()}
+              />
+              <TouchableOpacity
+                style={[styles.primaryBtn, (!noteDraft.trim() || noteSaving) && styles.disabledBtn]}
+                onPress={() => void handleAddBookmark()}
+                disabled={!noteDraft.trim() || noteSaving}
+              >
+                <Text style={styles.btnText}>{noteSaving ? 'Saving…' : 'Save'}</Text>
+              </TouchableOpacity>
+            </View>
+            {bookmarks.length === 0 ? (
+              <View style={styles.modalCenter}>
+                <Text style={styles.subtleText}>No bookmarks yet. Pin a note to the current timestamp above.</Text>
+              </View>
+            ) : (
+              <ScrollView contentContainerStyle={styles.cueList}>
+                {bookmarks.map((b) => (
+                  <View key={b.id} style={styles.cueRow}>
+                    <TouchableOpacity
+                      style={styles.noteBody}
+                      onPress={() => {
+                        seekToTime(b.timestampSeconds);
+                        setNotesVisible(false);
+                      }}
+                    >
+                      <Text style={styles.cueTime}>{formatTime(b.timestampSeconds)}</Text>
+                      <Text style={styles.cueText}>{b.text}</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity onPress={() => void handleDeleteBookmark(b.id)} style={styles.noteDeleteBtn}>
+                      <Text style={styles.noteDeleteText}>Delete</Text>
+                    </TouchableOpacity>
+                  </View>
                 ))}
               </ScrollView>
             )}
@@ -912,9 +1175,14 @@ const styles = StyleSheet.create({
   headerTitleWrap: { flex: 1, marginHorizontal: 6 },
   headerTitle: { color: '#F8FAFC', fontSize: 15, fontWeight: '600' },
   metaText: { color: '#94A3B8', fontSize: 12, marginTop: 2 },
+  headerActions: { flexDirection: 'row', alignItems: 'center', gap: 6 },
   ccBtn: { borderWidth: 1, borderColor: '#475569', borderRadius: 6, paddingHorizontal: 9, paddingVertical: 5, backgroundColor: '#1E293B' },
   ccText: { color: '#F8FAFC', fontSize: 12, fontWeight: '700' },
-  ccSpacer: { width: 36 },
+  noteComposer: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 14, paddingVertical: 12, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: '#1E293B' },
+  noteInput: { flex: 1, backgroundColor: '#1E293B', color: '#F8FAFC', borderRadius: 8, paddingHorizontal: 12, paddingVertical: 8, fontSize: 14, borderWidth: 1, borderColor: '#334155' },
+  noteBody: { flex: 1, flexDirection: 'row', gap: 10 },
+  noteDeleteBtn: { paddingHorizontal: 8, paddingVertical: 4 },
+  noteDeleteText: { color: '#FCA5A5', fontSize: 12, fontWeight: '600' },
   dataBarWrap: { paddingHorizontal: 14, paddingVertical: 8, backgroundColor: '#0F172A', borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: '#1E293B', gap: 5 },
   dataBarHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
   dataBarText: { color: '#CBD5E1', fontSize: 12, fontWeight: '600', fontVariant: ['tabular-nums'] },
